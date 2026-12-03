@@ -110,19 +110,42 @@ interface SparqlBinding {
 type SparqlRow = Record<string, SparqlBinding>;
 
 /** Namespaces rendered as prefixed names in `content[]`; longer IRIs come first. */
-const NAMESPACES: ReadonlyArray<readonly [string, string]> = [
-  ['http://www.wikidata.org/entity/', 'wd:'],
-  ['http://www.wikidata.org/prop/direct/', 'wdt:'],
-  ['http://www.wikidata.org/prop/statement/', 'ps:'],
-  ['http://www.wikidata.org/prop/qualifier/', 'pq:'],
-  ['http://www.wikidata.org/prop/', 'p:'],
-  ['http://www.w3.org/2001/XMLSchema#', 'xsd:'],
-];
+const NAMESPACES = (
+  [
+    ['http://www.wikidata.org/prop/statement/value-normalized/', 'psn:'],
+    ['http://www.wikidata.org/prop/qualifier/value-normalized/', 'pqn:'],
+    ['http://www.wikidata.org/prop/reference/value-normalized/', 'prn:'],
+    ['http://www.wikidata.org/prop/statement/value/', 'psv:'],
+    ['http://www.wikidata.org/prop/qualifier/value/', 'pqv:'],
+    ['http://www.wikidata.org/prop/reference/value/', 'prv:'],
+    ['http://www.wikidata.org/prop/direct-normalized/', 'wdtn:'],
+    ['http://www.wikidata.org/entity/statement/', 'wds:'],
+    ['http://www.wikidata.org/prop/direct/', 'wdt:'],
+    ['http://www.wikidata.org/prop/statement/', 'ps:'],
+    ['http://www.wikidata.org/prop/qualifier/', 'pq:'],
+    ['http://www.wikidata.org/prop/reference/', 'pr:'],
+    ['http://www.wikidata.org/prop/novalue/', 'wdno:'],
+    ['http://www.wikidata.org/entity/', 'wd:'],
+    ['http://www.wikidata.org/value/', 'wdv:'],
+    ['http://www.wikidata.org/reference/', 'wdref:'],
+    ['http://www.wikidata.org/prop/', 'p:'],
+    ['http://wikiba.se/ontology#', 'wikibase:'],
+    ['http://www.w3.org/2001/XMLSchema#', 'xsd:'],
+  ] as const
+).toSorted(([left], [right]) => right.length - left.length);
 
-/** An IRI as a prefixed name when a known namespace covers it, otherwise `<iri>`. */
+/** Unescaped ASCII subset of PN_LOCAL. WDQS decodes percent escapes in prefixed names. */
+const SPARQL_LOCAL_NAME = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$/;
+
+/** A prefixed name that round-trips through WDQS, or the complete IRI in angle brackets. */
 function compactIri(iri: string): string {
   const match = NAMESPACES.find(([ns]) => iri.startsWith(ns));
-  return match ? `${match[1]}${iri.slice(match[0].length)}` : `<${iri}>`;
+  if (match) {
+    const [namespace, prefix] = match;
+    const localName = iri.slice(namespace.length);
+    if (SPARQL_LOCAL_NAME.test(localName)) return `${prefix}${localName}`;
+  }
+  return `<${iri}>`;
 }
 
 /**

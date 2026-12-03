@@ -848,5 +848,46 @@ describe('wikidataSparqlQuery', () => {
           ?.note.value,
       ).toBe(value);
     });
+
+    it('renders reusable Wikidata terms and preserves the original bindings', async () => {
+      const uriTerms = [
+        [
+          'http://www.wikidata.org/entity/statement/q42-D8404CDA-25E4-4334-AF13-A3290BCD9C0F',
+          'wds:q42-D8404CDA-25E4-4334-AF13-A3290BCD9C0F',
+        ],
+        ['http://www.wikidata.org/value/123abc', 'wdv:123abc'],
+        ['http://www.wikidata.org/reference/456def', 'wdref:456def'],
+        ['http://www.wikidata.org/prop/statement/value/P214', 'psv:P214'],
+        ['http://www.wikidata.org/prop/statement/value-normalized/P214', 'psn:P214'],
+        ['http://www.wikidata.org/prop/qualifier/value/P214', 'pqv:P214'],
+        ['http://www.wikidata.org/prop/qualifier/value-normalized/P214', 'pqn:P214'],
+        ['http://www.wikidata.org/prop/reference/P214', 'pr:P214'],
+        ['http://www.wikidata.org/prop/reference/value/P214', 'prv:P214'],
+        ['http://www.wikidata.org/prop/reference/value-normalized/P214', 'prn:P214'],
+        ['http://www.wikidata.org/prop/direct-normalized/P214', 'wdtn:P214'],
+        ['http://www.wikidata.org/prop/novalue/P214', 'wdno:P214'],
+        ['http://wikiba.se/ontology#NormalRank', 'wikibase:NormalRank'],
+        ['http://www.wikidata.org/entity/Q42.1', 'wd:Q42.1'],
+        ['http://www.wikidata.org/entity/Q42/part', '<http://www.wikidata.org/entity/Q42/part>'],
+        ['http://www.wikidata.org/entity/Q42%2F1', '<http://www.wikidata.org/entity/Q42%2F1>'],
+        ['http://www.wikidata.org/entity/Q42.', '<http://www.wikidata.org/entity/Q42.>'],
+        ['https://www.wikidata.org/entity/Q42', '<https://www.wikidata.org/entity/Q42>'],
+      ];
+      const datatype = 'http://www.wikidata.org/entity/Q42/type';
+      const bindings = [
+        ...uriTerms.map(([value]) => ({ term: { type: 'uri', value } })),
+        { term: { type: 'literal', value: 'lexical form', datatype } },
+      ];
+      mockQuery.mockResolvedValue({ head: { vars: ['term'] }, results: { bindings } });
+
+      const result = await runToolContract(wikidataSparqlQuery, { query: 'SELECT ?term {}' });
+      expect(result.structuredContent).toMatchObject({ results: bindings });
+      const text = (result.content[0] as { text: string }).text;
+      expect(tableRows(text).map(inlineText)).toEqual([
+        ...uriTerms.map(([, term]) => `| ${term} |`),
+        `| "lexical form"^^<${datatype}> |`,
+      ]);
+      expect(text).toContain('](<http://www.wikidata.org/entity/Q42%2F1>)');
+    });
   });
 });
