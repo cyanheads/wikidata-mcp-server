@@ -23,6 +23,7 @@ export type RawSearchResult = {
   match?: {
     type: string;
     language: string;
+    text?: string | null;
   } | null;
 };
 
@@ -143,6 +144,7 @@ export type SearchResult = {
   match: {
     type: string;
     language: string;
+    text?: string;
   };
 };
 

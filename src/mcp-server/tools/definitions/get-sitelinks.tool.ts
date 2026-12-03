@@ -40,7 +40,7 @@ export const wikidataGetSitelinks = tool('wikidata_get_sitelinks', {
       .string()
       .min(1)
       .describe(
-        'Q-ID of the item (e.g., "Q76"), bare or as an entity URI or wd: form (e.g., "http://www.wikidata.org/entity/Q76", "wd:Q76"). Only items have sitelinks; properties (P-IDs) are not supported.',
+        'Q-ID of the item, bare or as a Wikidata item page URL, entity URI, or wd: form (e.g., "Q76", "https://www.wikidata.org/wiki/Q76", "http://www.wikidata.org/entity/Q76", "wd:Q76"). Only items have sitelinks.',
       ),
     sites: z
       .array(z.string().min(1))
@@ -101,7 +101,8 @@ export const wikidataGetSitelinks = tool('wikidata_get_sitelinks', {
       reason: 'not_an_item',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A P-ID was supplied — only items (Q-IDs) have sitelinks.',
-      recovery: 'Supply a Q-ID (Q followed by digits). Properties do not have Wikipedia sitelinks.',
+      recovery:
+        'Supply a Q-ID, bare or as a Wikidata item page URL, entity URI, or wd: form. Only items have sitelinks.',
     },
   ],
 

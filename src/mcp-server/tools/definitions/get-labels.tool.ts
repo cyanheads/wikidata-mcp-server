@@ -21,7 +21,7 @@ const MAX_LANGUAGES = 50;
 
 export const wikidataGetLabels = tool('wikidata_get_labels', {
   title: 'Get Wikidata Labels',
-  description: `Resolve QIDs or PIDs to their human-readable labels and descriptions, with no claim data. Resolves up to ${ID_CAP} distinct IDs per call, batched automatically; distinct IDs past the first ${ID_CAP} come back in deferredIds to send in a follow-up call. Accepts bare IDs (Q76), entity URIs (http://www.wikidata.org/entity/Q76), and wd:Q76 — the forms wikidata_sparql_query returns — so its results can be humanized as they are.`,
+  description: `Resolve QIDs or PIDs to their human-readable labels and descriptions, with no claim data. Resolves up to ${ID_CAP} distinct IDs per call, batched automatically; distinct IDs past the first ${ID_CAP} come back in deferredIds to send in a follow-up call. Accepts bare IDs, Wikidata page URLs, entity URIs, and wd: forms. Pass entity URIs and wd: terms from wikidata_sparql_query directly to humanize its results.`,
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -30,7 +30,7 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
       .min(1)
       .max(MAX_ENTRIES)
       .describe(
-        `Q-IDs (e.g., "Q76") or P-IDs (e.g., "P31") to resolve, bare or as an entity URI or wd: form (e.g., "http://www.wikidata.org/entity/Q76", "wd:Q76"). Up to ${MAX_ENTRIES.toLocaleString('en-US')} entries; duplicates count once, the first ${ID_CAP} distinct IDs resolve, and the rest come back in deferredIds. A malformed entry is returned in invalid without failing the call.`,
+        `Q-IDs or P-IDs to resolve, bare or as a Wikidata page URL, entity URI, or wd: form (e.g., "Q76", "https://www.wikidata.org/wiki/Q76", "http://www.wikidata.org/entity/Q76", "wd:Q76"). Up to ${MAX_ENTRIES.toLocaleString('en-US')} entries; duplicates count once, the first ${ID_CAP} distinct IDs resolve, and the rest come back in deferredIds. A malformed entry is returned in invalid without failing the call.`,
       ),
     languages: languageCodes([DEFAULT_LANGUAGE])
       .max(MAX_LANGUAGES)
@@ -98,9 +98,9 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
     {
       reason: 'invalid_ids',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No entry in the array is a Q-ID or P-ID, bare or as an entity URI or wd: form.',
+      when: 'No entry in the array identifies a Q-ID or P-ID in any supported form.',
       recovery:
-        'Send Q+digits or P+digits IDs (e.g., Q76, P31), bare or as http://www.wikidata.org/entity/Q76 or wd:Q76. Use wikidata_search_entities to find an ID by name.',
+        'Send Q-IDs or P-IDs, bare or as Wikidata page URLs, entity URIs, or wd: forms. Use wikidata_search_entities to find an ID by name.',
     },
   ],
 

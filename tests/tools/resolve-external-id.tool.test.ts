@@ -25,6 +25,7 @@ import {
 
 const mockQuery = vi.fn();
 const mockFetchPropertyDataType = vi.fn();
+const mockUnrecognizedTermLanguages = vi.fn();
 
 /** The SPARQL service the tool reaches: the `mockQuery` stub, unless a case installs the real one. */
 const sparqlService: { real?: WikidataSparqlService } = {};
@@ -41,7 +42,10 @@ vi.mock('@/services/wikidata/wikidata-sparql-service.js', async (importOriginal)
  */
 vi.mock('@/services/wikidata/wikidata-rest-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/wikidata/wikidata-rest-service.js')>()),
-  getWikidataRestService: () => ({ fetchPropertyDataType: mockFetchPropertyDataType }),
+  getWikidataRestService: () => ({
+    fetchPropertyDataType: mockFetchPropertyDataType,
+    unrecognizedTermLanguages: mockUnrecognizedTermLanguages,
+  }),
 }));
 
 /** A REST rejection shaped like the McpError fetchWithTimeout throws for a non-2xx. */
@@ -102,6 +106,7 @@ describe('wikidataResolveExternalId', () => {
     vi.clearAllMocks();
     // Every property under test is a real external-ID property unless a case says otherwise.
     mockFetchPropertyDataType.mockResolvedValue('external-id');
+    mockUnrecognizedTermLanguages.mockResolvedValue([]);
   });
 
   it('resolves a DOI to a Wikidata entity', async () => {
@@ -532,6 +537,37 @@ describe('wikidataResolveExternalId', () => {
     });
     const respond = (...bindings: ReturnType<typeof row>[]) =>
       mockQuery.mockResolvedValue({ head: { vars: [] }, results: { bindings } });
+
+    it('looks up labeled ISBNs in both graphs using same-scheme forms', async () => {
+      respond(row('Q135530295', 2, 'Break: Poems On Mental Illness'));
+
+      const result = await call({ property: 'P957', value: '  ISBN-10: 195043303X  ' });
+
+      expect(mockQuery).toHaveBeenCalledTimes(2);
+      for (const [query] of mockQuery.mock.calls) {
+        expect(query).toContain('("ISBN-10: 195043303X" 0) ("1-950433-03-X" 1) ("195043303X" 2)');
+      }
+      expect(result.structuredContent).toMatchObject({
+        match: { id: 'Q135530295', rank: 'normal' },
+        value: 'ISBN-10: 195043303X',
+      });
+      const text = (result.content[0] as { text: string }).text;
+      expect(text).toContain('**Value searched:** ISBN-10: 195043303X');
+      expect(text).toContain('**QID:** Q135530295');
+    });
+
+    it('prefers the exact ISBN even when a fallback claimant has a better rank', async () => {
+      respond(
+        { ...row('Q1', 0, 'As given'), rank: rankBinding('Deprecated'), best: bestBinding(false) },
+        row('Q2', 1, 'Hyphenated'),
+      );
+
+      const result = await call({ property: 'P212', value: '9780345391803' });
+
+      expect(sentQuery()).toContain('("9780345391803" 0) ("978-0-345-39180-3" 1)');
+      expect(result.structuredContent).toMatchObject({ match: { id: 'Q1', rank: 'deprecated' } });
+      expect(result.structuredContent).not.toHaveProperty('multipleMatches');
+    });
 
     it('prefers a claimant of the form tried first over one of the variant', async () => {
       respond(row('Q101574421', 0, 'As given'), row('Q999', 1, 'Variant'));
@@ -1092,18 +1128,25 @@ describe('wikidataResolveExternalId', () => {
     expect(calledQuery).toContain('ps:P356');
   });
 
-  /** #21: this call site validates `property` itself rather than via normalizeId/isPId. */
-  it('trims surrounding whitespace from property', async () => {
+  it.each([
+    ' P356 ',
+    'wd:P356',
+    'http://www.wikidata.org/entity/P356',
+    'https://www.wikidata.org/wiki/Property:P356?uselang=en#P31',
+  ])('resolves property input %j as P356', async (property) => {
     mockQuery.mockResolvedValue(successResponse);
 
     const ctx = createMockContext({ errors: wikidataResolveExternalId.errors });
     const input = wikidataResolveExternalId.input.parse({
-      property: ' P356 ',
+      property,
       value: '10.1038/nature01234',
     });
     const result = await wikidataResolveExternalId.handler(input, ctx);
 
     expect(result.property).toBe('P356');
+    expect(wikidataResolveExternalId.format?.(result)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining('P356') })]),
+    );
     const [calledQuery] = mockQuery.mock.calls[0] as [string, ...unknown[]];
     expect(calledQuery).toContain('ps:P356');
   });
@@ -1243,6 +1286,53 @@ describe('wikidataResolveExternalId', () => {
     const uri = (qid: string) => ({ type: 'uri', value: `http://www.wikidata.org/entity/${qid}` });
     const literal = (value: string, lang: string) => ({ type: 'literal', value, 'xml:lang': lang });
 
+    it('withholds mul for a rejected code and retains exact labels, claimants, and graph notices', async () => {
+      mockUnrecognizedTermLanguages.mockResolvedValue(['jp']);
+      mockQuery.mockResolvedValueOnce({
+        head: { vars: ['item', 'itemLabel', 'mulLabel'] },
+        results: {
+          bindings: [
+            { item: uri('Q111'), ...firstFormClaim, mulLabel: literal('Mul Only', 'mul') },
+            { item: uri('Q222'), ...firstFormClaim, itemLabel: literal('Exact', 'jp') },
+          ],
+        },
+      });
+      mockQuery.mockRejectedValueOnce(timeout('Scholarly timeout'));
+      const result = await call({ property: 'P356', value: '10.1234/dup', language: 'jp' });
+
+      expect(result.structuredContent).toMatchObject({
+        match: null,
+        multipleMatches: [
+          { id: 'Q111', label: '', rank: 'normal' },
+          { id: 'Q222', label: 'Exact', rank: 'normal' },
+        ],
+        unavailableGraphs: ['scholarly_articles'],
+        unrecognizedLanguages: ['jp'],
+        notice: expect.stringMatching(/scholarly_articles.*jp/),
+      });
+      const text = result.content?.map((block) => ('text' in block ? block.text : '')).join('\n');
+      for (const value of ['Q111', 'Q222', 'Exact', 'jp', 'scholarly_articles'])
+        expect(text).toContain(value);
+      expect(text).not.toContain('Mul Only');
+    });
+
+    it('retains the fallback and reports an unavailable term-language list', async () => {
+      mockUnrecognizedTermLanguages.mockResolvedValue(undefined);
+      mockQuery.mockResolvedValue({
+        head: { vars: ['item', 'mulLabel'] },
+        results: {
+          bindings: [
+            { item: uri('Q42'), ...firstFormClaim, mulLabel: literal('Douglas Adams', 'mul') },
+          ],
+        },
+      });
+      const result = await call({ property: 'P356', value: '10.1234/dup', language: 'jp' });
+      expect(result.structuredContent).toMatchObject({
+        match: { id: 'Q42', label: 'Douglas Adams' },
+        notice: expect.stringContaining('unchecked'),
+      });
+    });
+
     it('also selects the mul label in the query', async () => {
       mockQuery.mockResolvedValue(noResultResponse);
 
@@ -1296,6 +1386,7 @@ describe('wikidataResolveExternalId', () => {
       const result = await call({ property: 'P345', value: 'nm1682433', language: 'de' });
 
       expect(result.structuredContent).toMatchObject({ match: { label: 'Barack Obama (de)' } });
+      expect(mockUnrecognizedTermLanguages).not.toHaveBeenCalled();
     });
 
     it('applies the fallback to each entry of multipleMatches', async () => {
@@ -1335,6 +1426,12 @@ describe('wikidataResolveExternalId', () => {
  */
 describe('normalizeExternalId', () => {
   it.each([
+    ['P212', 'ISBN-13: 9780345391804'],
+    ['P212', 'ISBN-10: 9780345391803'],
+    ['P212', 'ISBN-13: 0679720758'],
+    ['P957', 'ISBN-10: 9780345391803'],
+    ['P957', '9780345391803'],
+    ['P957', '0679720758 supplement'],
     ['P932', 'PMC7652289x'],
     ['P6782', 'https://example.org/042nb2s44'],
     ['P6782', 'https://ror.org/042nb2s44/extra'],
@@ -1344,6 +1441,15 @@ describe('normalizeExternalId', () => {
     ['P214', 'https://ror.org/042nb2s44'],
   ])('keeps unsupported %s input literal: %s', (property, value) => {
     expect(normalizeExternalId(property, `  ${value}  `)).toEqual([value]);
+  });
+
+  it.each([
+    ['P212', '978-0-345-39180-3', ['978-0-345-39180-3', '9780345391803']],
+    ['P212', 'ISBN 9780345391803', ['ISBN 9780345391803', '978-0-345-39180-3', '9780345391803']],
+    ['P957', '0679720758', ['0679720758', '0-679-72075-8']],
+    ['P957', '195043303x', ['195043303x', '1-950433-03-X', '195043303X']],
+  ])('adds exact lookup forms for %s %s', (property, value, variants) => {
+    expect(normalizeExternalId(property, value)).toEqual(variants);
   });
 
   it.each([

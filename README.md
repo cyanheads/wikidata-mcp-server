@@ -13,7 +13,7 @@
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/wikidata-mcp-server/releases/latest/download/wikidata-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=wikidata-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvd2lraWRhdGEtbWNwLXNlcnZlciJdfQ==) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22wikidata-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fwikidata-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/wikidata-mcp-server/releases/latest/download/wikidata-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22wikidata-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fwikidata-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 
@@ -60,16 +60,16 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 - Searches labels, aliases, and descriptions; `type="item"` for people, places, and works, `type="property"` for P-IDs
 - Takes a Wikidata language code (`en`, `de`, `pt-br`; case-insensitive); `limit` defaults to 10 and serves up to 500 per page
 - The endpoint returns no total: page by sending each page's `nextOffset` as `offset` (0–9,999) until a page returns no results or no `nextOffset`; only the first 10,000 results are reachable
-- Each hit includes match metadata saying whether it matched a label or alias
+- Each hit identifies the matched label or alias and its language. When Wikidata supplies the matched text, `match.text` preserves it.
 
 ---
 
 ### `wikidata_get_entity` <sub>tool</sub>
 
-- Q-IDs (e.g. `Q76`) fetch items and P-IDs (e.g. `P31`) fetch properties; `fields` selects `labels`, `descriptions`, `aliases`, `statements`, or `sitelinks`, and narrows the upstream fetch
-- `id` may be bare, an entity URI (`http://www.wikidata.org/entity/Q76`), or `wd:Q76`, as on `wikidata_get_labels`, `wikidata_get_statements`, and `wikidata_get_sitelinks`
+- Q-IDs (e.g. `Q76`) fetch items and P-IDs (e.g. `P31`) fetch properties; `fields` selects `labels`, `descriptions`, `aliases`, `statements`, or `sitelinks`, and narrows the upstream fetch. Omission and `fields: []` both select all categories
+- `id` may be bare, an entity URI (`http://www.wikidata.org/entity/Q76`), a Wikidata page URL (`https://www.wikidata.org/wiki/Q76` or `/wiki/Property:P31` on the same host), or `wd:Q76`, as on `wikidata_get_labels`, `wikidata_get_statements`, and `wikidata_get_sitelinks`
 - A merged ID returns the canonical `id` and the requested `redirectedFrom` on the entity, statement, and sitelink tools.
-- `languages` filters multilingual maps to the given language codes
+- `languages` filters multilingual maps to the requested codes. For missing terms, `unrecognizedLanguages` names codes rejected by Wikidata. Recognized codes can use `mul`. If the language list is unavailable, the tool keeps the fallback and reports that the codes went unchecked.
 - An entity too large to inline returns an outline of field categories with byte sizes; its `retrieval_notice` names a `fields` set that fits and points oversized statements or sitelinks to the tool that can narrow them
 
 ---
@@ -77,7 +77,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 ### `wikidata_get_labels` <sub>tool</sub>
 
 - Up to 500 distinct IDs per call via the MediaWiki `wbgetentities` API (batched 50 at a time), with up to 50 language codes per request; `ids` takes up to 10,000 entries, and distinct IDs past the first 500 come back in `deferredIds` to send in a follow-up call
-- IDs may be bare (`Q76`), entity URIs (`http://www.wikidata.org/entity/Q76`), or `wd:Q76`, the forms SPARQL results carry
+- IDs may be bare (`Q76`), entity URIs (`http://www.wikidata.org/entity/Q76`), Wikidata page URLs, or `wd:Q76`
 - Reports a `found` count and `notFound` IDs for partial results; malformed entries come back in `invalid` and fail the call (`invalid_ids`) only when no valid ID remains
 - `unrecognizedLanguages` names requested codes that Wikidata rejected. Recognized languages still return their labels and descriptions.
 
@@ -86,11 +86,12 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 ### `wikidata_get_statements` <sub>tool</sub>
 
 - `properties` limits the fetch to specific P-IDs (omit for all); item QIDs and quantity units in values, qualifiers, and references are resolved to labels unless `resolve_labels=false`, and every P-ID the statements name is labelled in `propertyLabels`
+- `identifiers="only"` selects external-ID properties and `"exclude"` selects the other properties. The default `"include"` keeps both. The filter applies before rank, totals, paging and labels.
 - `rank="best"` keeps each property's preferred statements, or its normal ones when none is preferred, and never deprecated ones: the statements SPARQL's truthy `wdt:` reads (default `"all"`)
 - Each property returns up to `limit` statements (default 10, at most 500) from `offset`, in upstream order; `propertyTotals` counts every statement a property holds, and `nextOffset`, present while any property holds more, continues every property at once
 - Requested properties with no statements have a zero in `propertyTotals` and are named in the notice. A claim with an unknown value (`somevalue`) or an explicitly absent value (`novalue`) still counts.
 - Dates carry their calendar model and coordinates their globe when Wikidata supplies them. References stay grouped by source.
-- A page of several properties too large to inline returns an outline of P-IDs with byte sizes, largest first (as of 2026-11-15, unfiltered Q30 carries 475 properties across 1,766 statements); re-call with the same `limit`, `offset`, and `rank` plus `properties` whose sizes sum to 24,000 or less, as the `retrieval_notice` suggests. A single property is never outlined: it returns its window
+- A page of several properties too large to inline returns an outline of P-IDs with byte sizes, largest first (as of 2026-11-15, unfiltered Q30 carries 475 properties across 1,766 statements); re-call with the same `limit`, `offset`, `rank`, and `identifiers` plus `properties` whose sizes sum to 24,000 or less, as the `retrieval_notice` suggests. A single property is never outlined: it returns its window
 
 ---
 
@@ -115,10 +116,11 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 ### `wikidata_resolve_external_id` <sub>tool</sub>
 
 - Resolves external IDs to Q-IDs, including DOI, PMID, ORCID, OpenAlex and IMDb IDs. Recognized input forms also include `PMC`-prefixed PMCIDs (P932), ROR URLs (P6782), spaced ISNIs (P213), and arXiv labels or abstract URLs (P818).
+- ISBN-13 (P212) and ISBN-10 (P957) keep the supplied spelling first. A valid ISBN can also match its hyphenated or compact spelling within the same scheme.
 - The property must have data type `external-id`; item-valued or media properties (e.g. `P31`, `P18`) are rejected
 - Searches the main graph and the scholarly-article graph (where scholarly articles and their DOIs and PMIDs live) in parallel; a graph that does not answer is named in `unavailableGraphs`, and the result covers the other
 - Matches through statements of every rank, entities holding the ID at best rank first, then another non-deprecated rank, then deprecated; `match.rank` reports the statement's rank (`deprecated` usually means a retired or mistaken ID)
-- Returns `match=null` when not found (the Query Service lags the live wiki, so null is not proof of absence) and `multipleMatches` (at most 5) when more than one entity claims the same ID; the label uses the requested `language`, falling back to `mul`
+- Returns `match=null` when not found (the Query Service lags the live wiki, so null is not proof of absence) and `multipleMatches` (at most 5) when more than one entity claims the same ID; labels prefer the requested `language`. A `mul` fallback is suppressed for a rejected code and retained with a notice when the language check is unavailable.
 
 ---
 
@@ -198,8 +200,15 @@ All configuration is validated at startup via Zod schemas. Key environment varia
 | `WIKIDATA_REST_TIMEOUT_MS` | Max wait for REST API responses in ms | `10000` |
 | `WIKIDATA_CLAMP_LIMITS` | Serve a count above its per-call cap at the cap, with a notice; `false` rejects it instead | `true` |
 | `OTEL_ENABLED` | Enable OpenTelemetry | `false` |
+| `MCP_USAGE_REPORTING` | Opt in to a daily summary of tool-call counts, failure types, and latency. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
+
+### Usage reports
+
+Usage reports are **off by default**. To opt in, set `MCP_USAGE_REPORTING=true`. Any value of `DO_NOT_TRACK` other than `0`, `false`, `no`, or `off` keeps reports off.
+
+When enabled, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` once a day and at shutdown. It includes tool-call counts, failure types, latency, the server and runtime versions, OS, and CPU architecture. Reports identify the install only by a keyed hash of a random ID and never include argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 ## Running the server
 

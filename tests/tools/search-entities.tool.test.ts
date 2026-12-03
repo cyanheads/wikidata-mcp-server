@@ -8,6 +8,7 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { wikidataSearchEntities } from '@/mcp-server/tools/definitions/search-entities.tool.js';
+import { inlineText } from '../helpers/markdown.js';
 
 const mockSearch = vi.fn();
 
@@ -127,6 +128,24 @@ describe('wikidataSearchEntities', () => {
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('0');
   });
+
+  it.each([
+    ['item', 'Q9696', 'alias', 'mul', 'JFK [*airport*]'],
+    ['property', 'P31', 'label', 'en', 'instance of'],
+  ] as const)(
+    'returns the matched text on both surfaces for a %s hit',
+    async (type, id, kind, language, text) => {
+      mockSearch.mockResolvedValue([{ id, match: { type: kind, language, text } }]);
+      const result = await runToolContract(wikidataSearchEntities, { query: 'example', type });
+      expect(result.structuredContent).toMatchObject({
+        results: [{ id, match: { type: kind, language, text } }],
+      });
+      const block = result.content[0];
+      expect(block?.type === 'text' && inlineText(block.text)).toContain(
+        `Match: ${kind} (${language}): ${text}`,
+      );
+    },
+  );
 
   it('pagination: offset and limit are forwarded to service', async () => {
     mockSearch.mockResolvedValue([]);

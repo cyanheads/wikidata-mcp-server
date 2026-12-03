@@ -123,7 +123,8 @@ export const wikidataEntityResource = resource('wikidata://entity/{id}', {
     }
 
     lines.push('');
-    lines.push(`**Wikidata URL:** https://www.wikidata.org/wiki/${encodeURIComponent(entity.id)}`);
+    const page = `${isPId(entity.id) ? 'Property:' : ''}${encodeURIComponent(entity.id)}`;
+    lines.push(`**Wikidata URL:** https://www.wikidata.org/wiki/${page}`);
 
     return lines.join('\n');
   },

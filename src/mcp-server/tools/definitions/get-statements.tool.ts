@@ -34,18 +34,25 @@ import {
  * statements in one response, so the cap bounds the response, not an upstream page.
  */
 const LIMIT_CAP = 500;
+const identifiers = z.enum(['include', 'exclude', 'only']);
 
 /**
  * The outline's re-call notice. Following it must return statements, so its example is a
  * literal `properties` set packed largest-first (first fit) within the budget — never the
  * largest sections, which on a major item each overflow alone. Sizes are additive upper
  * bounds (see the extractor in the handler), so the sum a caller computes is a safe test.
- * They measure this call's window, so the re-call names the same limit, offset, and rank.
+ * They measure this call's window, so the re-call preserves paging, rank, and identifier selection.
  */
 function retrievalNotice(
   totalBytes: number,
   sections: SectionMeta[],
-  window: { limit: number; offset: number; rank: string; resolvedId?: string },
+  window: {
+    limit: number;
+    offset: number;
+    rank: string;
+    identifiers: z.infer<typeof identifiers>;
+    resolvedId?: string;
+  },
 ): string {
   const budget = DEFAULT_OUTLINE_BUDGET_BYTES;
   const chosen: string[] = [];
@@ -57,7 +64,7 @@ function retrievalNotice(
     }
   }
   const id = window.resolvedId ? `id: "${window.resolvedId}"` : 'the same id';
-  const sameCall = `${id}, limit: ${window.limit}, offset: ${window.offset}, and rank: "${window.rank}"`;
+  const sameCall = `${id}, limit: ${window.limit}, offset: ${window.offset}, rank: "${window.rank}", and identifiers: "${window.identifiers}"`;
   const parts = [
     `Statement set too large to inline: ${totalBytes} bytes against a ${budget}-byte budget.`,
   ];
@@ -67,7 +74,7 @@ function retrievalNotice(
       : `Every property here is larger than the budget on its own; re-call wikidata_get_statements with ${sameCall}, plus properties:[...] naming one P-ID per call.`,
   );
   parts.push(
-    `Sizes add up: any selection whose listed sizes sum to ${budget} bytes or less returns its statements at that limit, offset, and rank, and a single property is never outlined.`,
+    `Sizes add up: any selection whose listed sizes sum to ${budget} bytes or less returns its statements with those settings, and a single property is never outlined.`,
   );
   return parts.join(' ');
 }
@@ -84,7 +91,7 @@ function bestRank(statements: RawStatement[]): RawStatement[] {
 export const wikidataGetStatements = tool('wikidata_get_statements', {
   title: 'Get Wikidata Statements',
   description:
-    'Fetch property claims for a Wikidata entity with qualifier and reference detail. Item QIDs and quantity units — in values, qualifiers, and references — are resolved to human-readable labels by default, and every P-ID the statements name comes back labelled in propertyLabels. Each property returns up to limit statements (default 10) starting at offset, in upstream order; propertyTotals counts every statement each property holds, and nextOffset, present while any property holds more, continues every property at once. Use the properties parameter to fetch only specific P-IDs — omitting it returns every property, and a well-connected item (a country, a major city) carries hundreds of them: more than fits inline. A page of several properties over 24,000 bytes before labels comes back as kind: "outline" — every P-ID on the page with its byte size, largest first — instead of the statements; re-call with the same id, limit, offset, and rank plus properties:[...] naming P-IDs whose sizes sum to 24,000 or less (the retrieval_notice names one such set). Labels are added after that check, so a returned page can run past 24,000 bytes by their size, and a single property is never outlined: it returns its window whatever the size. Designed for fact verification: "what does Wikidata say about this entity\'s {property}?". For a current value, rank: "best" keeps each property\'s preferred statements, or its normal ones when none is preferred, and never deprecated ones — the statements SPARQL\'s wdt: reads. Check qualifiers and references for temporal scope and evidence.',
+    'Fetch property claims for a Wikidata entity with qualifier and reference detail. Item QIDs and quantity units — in values, qualifiers, and references — are resolved to human-readable labels by default, and every P-ID the statements name comes back labelled in propertyLabels. Each property returns up to limit statements (default 10) starting at offset, in upstream order; propertyTotals counts every statement each property holds, and nextOffset, present while any property holds more, continues every property at once. Use the properties parameter to fetch only specific P-IDs — omitting it considers every property, and a well-connected item (a country, a major city) carries hundreds of them: more than fits inline. Use identifiers: "exclude" for facts without external-ID properties, or "only" for external identifiers. A page of several properties over 24,000 bytes before labels comes back as kind: "outline" — every P-ID on the page with its byte size, largest first — instead of the statements; re-call with the same id, limit, offset, rank, and identifiers plus properties:[...] naming P-IDs whose sizes sum to 24,000 or less (the retrieval_notice names one such set). Labels are added after that check, so a returned page can run past 24,000 bytes by their size, and a single property is never outlined: it returns its window whatever the size. Designed for fact verification: "what does Wikidata say about this entity\'s {property}?". For a current value, rank: "best" keeps each property\'s preferred statements, or its normal ones when none is preferred, and never deprecated ones — the statements SPARQL\'s wdt: reads. Check qualifiers and references for temporal scope and evidence.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -92,13 +99,13 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       .string()
       .min(1)
       .describe(
-        'Q-ID (e.g., "Q76") or P-ID of the entity to fetch statements for, bare or as an entity URI or wd: form (e.g., "http://www.wikidata.org/entity/Q76", "wd:Q76").',
+        'Q-ID or P-ID of the entity to fetch statements for, bare or as a Wikidata page URL, entity URI, or wd: form (e.g., "Q76", "https://www.wikidata.org/wiki/Q76", "http://www.wikidata.org/entity/Q76", "wd:Q76").',
       ),
     properties: z
       .array(z.string().min(1))
       .optional()
       .describe(
-        'P-IDs to fetch (e.g., ["P31", "P569", "P27"]), bare or as an entity URI or wd: form. Omit to return all properties (may be large for major items).',
+        'P-IDs to fetch (e.g., ["P31", "P569", "P27"]), bare or as a Wikidata property page URL, entity URI, or wd: form. Omit to return all properties (may be large for major items).',
       ),
     language: languageCode()
       .default(DEFAULT_LANGUAGE)
@@ -116,6 +123,11 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       .default('all')
       .describe(
         'Which statements each property keeps. "all" keeps every statement, deprecated ones included. "best" keeps a property\'s preferred statements when it has any, otherwise its normal ones, and never deprecated ones — the truthy statements SPARQL\'s wdt: reads. Applied before every count, the limit/offset window, the outline check, and labels.',
+      ),
+    identifiers: identifiers
+      .default('include')
+      .describe(
+        'Select by the main property datatype before rank, paging, outlining, and labels. "include" keeps all properties, "exclude" drops external-id properties, and "only" keeps external-id properties. An unknown datatype does not match external-id.',
       ),
     limit: z
       .number()
@@ -168,7 +180,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       )
       .optional()
       .describe(
-        'Present when kind = outline: the P-IDs with statements in this limit/offset window, largest first, each sized as the UTF-8 bytes its window adds to a response before labels. Sizes add up: copy names whose sizes sum to 24,000 or less into the properties input, with the same limit, offset, and rank, to retrieve them.',
+        'Present when kind = outline: the P-IDs with statements in this limit/offset window, largest first, each sized as the UTF-8 bytes its window adds to a response before labels. Sizes add up: copy names whose sizes sum to 24,000 or less into the properties input, with the same limit, offset, rank, and identifiers, to retrieve them.',
       ),
     // Named retrieval_notice, not notice: it is part of the outline payload the agent acts
     // on, not additive agent-facing context. Enrichment is merged *after* output.parse and
@@ -189,7 +201,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
     propertyTotals: z
       .record(z.string(), z.number())
       .describe(
-        'Statements each property in the selection holds after the rank filter and before the window, keyed by P-ID. Explicitly requested absent properties and properties emptied by rank "best" count as 0. Lists a property paged past its end too. Reported in both modes.',
+        'Statements each property in the selection holds after the rank filter and before the window, keyed by P-ID. Properties removed by identifiers are omitted. Explicitly requested absent properties and properties emptied by rank "best" count as 0. Lists a property paged past its end too. Reported in both modes.',
       ),
     returnedCount: z
       .number()
@@ -203,6 +215,9 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
         'Present in full mode while any property holds statements past this window: offset + limit. Re-call with offset: nextOffset to continue every property at once. Absent on the last page, and on an outline: re-call for this window first.',
       ),
     rank: z.enum(['all', 'best']).describe('The rank filter applied: "all" or "best".'),
+    identifiers: identifiers.describe(
+      'The identifier selection applied: "include", "exclude", or "only".',
+    ),
     labelsResolved: z
       .boolean()
       .describe(
@@ -231,7 +246,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       .string()
       .optional()
       .describe(
-        'Explains missing requested properties, a clamped limit, an offset past every property, deprecated-only claims excluded by best rank, or labels unavailable because of an outage or an unrecognized language.',
+        'Explains missing requested properties, requested properties left out by identifiers, a clamped limit, an offset past every property, deprecated-only claims excluded by best rank, or labels unavailable because of an outage or an unrecognized language.',
       ),
   },
   enrichmentTrailer: {
@@ -254,14 +269,14 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
       when: 'ID is not a valid Q-ID or P-ID format.',
-      recovery: 'Supply a valid Q-ID (Q followed by digits) or P-ID (P followed by digits).',
+      recovery: 'Supply a Q-ID or P-ID, bare or as a Wikidata page URL, entity URI, or wd: form.',
     },
     {
       reason: 'invalid_property',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A properties entry is not a valid P-ID format.',
       recovery:
-        'Every properties entry must be P followed by digits (e.g., P31). Find P-IDs with wikidata_search_entities using type="property".',
+        'Supply each property as a bare P-ID, Wikidata property page URL, entity URI, or wd: form. Find P-IDs with wikidata_search_entities using type="property".',
     },
   ],
 
@@ -306,6 +321,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       language: input.language,
       resolve_labels: input.resolve_labels,
       rank: input.rank,
+      identifiers: input.identifiers,
       limit: limit.applied,
       offset,
     });
@@ -321,27 +337,28 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
     }
     const { id: resolvedId, statements: rawStatements } = result;
 
-    /**
-     * The rank filter runs first, so the totals, the window, the outline decision, and the label
-     * batch see only the statements it keeps. Then each property is cut to its own window in
-     * upstream order. A property whose window comes out empty — paged past its end, or emptied
-     * by the rank — stays in the totals and is left out of `statements`.
-     */
-    const kept =
-      input.rank === 'best'
-        ? Object.fromEntries(
-            Object.entries(rawStatements).map(([propertyId, stmts]) => [
-              propertyId,
-              bestRank(stmts),
-            ]),
-          )
-        : rawStatements;
+    const properties = new Set(input.properties?.map(normalizeId));
+    const omitted: string[] = [];
+    const eligible = Object.entries(rawStatements).filter(([propertyId, stmts]) => {
+      if (input.identifiers === 'include' || stmts.length === 0) return true;
+      const datatype = stmts.find((stmt) => stmt.property?.data_type)?.property.data_type;
+      const isExternalId = datatype === 'external-id';
+      if (isExternalId === (input.identifiers === 'only')) return true;
+      if (properties.has(propertyId))
+        omitted.push(`${propertyId} (${datatype ?? 'datatype unknown'})`);
+      return false;
+    });
+    /** Retain each eligible property's total even when rank or paging empties its window. */
+    const kept = eligible.map(([propertyId, stmts]): [string, RawStatement[]] => [
+      propertyId,
+      input.rank === 'best' ? bestRank(stmts) : stmts,
+    ]);
     const propertyTotals = Object.fromEntries(
-      Object.entries(kept).map(([propertyId, stmts]) => [propertyId, stmts.length]),
+      kept.map(([propertyId, stmts]) => [propertyId, stmts.length]),
     );
     const statementCount = Object.values(propertyTotals).reduce((acc, n) => acc + n, 0);
     const end = offset + limit.applied;
-    const selected = Object.entries(kept)
+    const selected = kept
       .map(([propertyId, stmts]): [string, RawStatement[]] => [
         propertyId,
         stmts.slice(offset, end),
@@ -372,12 +389,15 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
         `${deprecatedOnly.join(', ')} ${holds} only deprecated statements, which rank "best" leaves out. Re-call with rank: "all" to read them.`,
       );
     }
-    const missing = [...new Set(input.properties?.map(normalizeId))].filter(
-      (propertyId) => !rawStatements[propertyId]?.length,
-    );
+    const missing = [...properties].filter((propertyId) => !rawStatements[propertyId]?.length);
     if (missing.length > 0) {
       for (const propertyId of missing) propertyTotals[propertyId] = 0;
       notices.push(`${resolvedId} has no statements for ${missing.join(', ')}.`);
+    }
+    if (omitted.length > 0) {
+      notices.push(
+        `identifiers "${input.identifiers}" omitted ${omitted.join(', ')}. Re-call with identifiers: "include" to include them in the selection.`,
+      );
     }
 
     const normalizeAll = (labelMap: Record<string, string>) =>
@@ -400,7 +420,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
      * Sections are P-IDs — the vocabulary the `properties` input speaks — each sized as the
      * UTF-8 bytes it adds to a response (`{"P31":[…]}`, key and punctuation included). Sizes
      * are therefore additive upper bounds: any selection whose sizes sum to the budget or less
-     * measures within it on a re-call with the same limit, offset, and rank — each property's
+     * measures within it on a re-call with the same limit, offset, rank, and identifiers — each property's
      * window depends on nothing else in the selection — and so returns statements.
      *
      * The decision is this tool's own rather than `outlineOnOverflow`'s, which measures
@@ -481,6 +501,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
       statementCount,
       propertyTotals,
       rank: input.rank,
+      identifiers: input.identifiers,
       labelsResolved,
     };
 
@@ -499,6 +520,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
           limit: limit.applied,
           offset,
           rank: input.rank,
+          identifiers: input.identifiers,
           ...(resolvedId !== id ? { resolvedId } : {}),
         }),
       } as never;
@@ -523,7 +545,7 @@ export const wikidataGetStatements = tool('wikidata_get_statements', {
   format: (result) => {
     const lines: string[] = [
       `## Statements for ${result.id}`,
-      `**Properties:** ${result.propertyCount} | **Total statements:** ${result.statementCount} | **Returned:** ${result.returnedCount} | **Rank:** ${result.rank} | **Labels resolved:** ${result.labelsResolved} | **Response:** ${result.kind}`,
+      `**Properties:** ${result.propertyCount} | **Total statements:** ${result.statementCount} | **Returned:** ${result.returnedCount} | **Rank:** ${result.rank} | **Identifiers:** ${result.identifiers} | **Labels resolved:** ${result.labelsResolved} | **Response:** ${result.kind}`,
     ];
     if (result.redirectedFrom) lines.push(`**Redirected from:** ${result.redirectedFrom}`);
     const totals = Object.entries(result.propertyTotals);

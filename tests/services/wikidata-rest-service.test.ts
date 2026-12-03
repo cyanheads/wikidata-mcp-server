@@ -50,6 +50,10 @@ const respondWith = (body: unknown) => mockFetch.mockImplementation(() => jsonRe
 const respondOnceWith = (body: unknown) =>
   mockFetch.mockImplementationOnce(() => jsonResponse(body));
 
+const termLanguages = {
+  query: { wbcontentlanguages: { en: { code: 'en' }, ja: { code: 'ja' }, mul: { code: 'mul' } } },
+};
+
 /** Answers every fetch with a fresh non-2xx — fetchWithTimeout rejects these before returning. */
 const respondWithStatus = (status: number, statusText: string, body = '{}') =>
   mockFetch.mockImplementation(() => new Response(body, { status, statusText }));
@@ -83,6 +87,144 @@ describe('WikidataRestService', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  describe('entity term language validation', () => {
+    const entity = {
+      id: 'Q42',
+      type: 'item',
+      labels: { ja: 'Japanese label', mul: 'Multilingual label' },
+      aliases: { mul: ['Multilingual alias'] },
+    };
+
+    beforeEach(() => {
+      initWikidataRestService({} as AppConfig, {} as StorageService);
+    });
+
+    it('preserves exact terms and recognized fallbacks, suppresses rejected codes, and reuses the language list', async () => {
+      mockFetch.mockImplementation((url) =>
+        jsonResponse(String(url).includes('wbcontentlanguages') ? termLanguages : entity),
+      );
+      const input = {
+        id: 'Q42',
+        fields: ['labels', 'aliases'] as const,
+        languages: ['ja', 'jp', 'en', 'fr-ca', 'jp'],
+      };
+      const first = await runToolContract(wikidataGetEntity, {
+        ...input,
+        fields: [...input.fields],
+      });
+      const second = await runToolContract(wikidataGetEntity, {
+        ...input,
+        fields: [...input.fields],
+      });
+      for (const result of [first, second]) {
+        expect(result.structuredContent).toMatchObject({
+          labels: { ja: 'Japanese label', en: 'Multilingual label' },
+          aliases: { ja: ['Multilingual alias'], en: ['Multilingual alias'] },
+          unrecognizedLanguages: ['jp', 'fr-ca'],
+          notice: expect.stringContaining('jp, fr-ca'),
+        });
+        expect(result.structuredContent).not.toHaveProperty('labels.jp');
+        expect(textOf(result)).toContain('Japanese label');
+        expect(textOf(result)).toContain('Multilingual alias');
+        expect(textOf(result)).toContain('jp, fr-ca');
+      }
+      expect(
+        mockFetch.mock.calls.filter(([url]) => String(url).includes('wbcontentlanguages')),
+      ).toHaveLength(1);
+    });
+
+    it('does not fetch the language list when selected terms are exact', async () => {
+      respondWith(entity);
+      const result = await runToolContract(wikidataGetEntity, {
+        id: 'Q42',
+        fields: ['labels'],
+        languages: ['ja'],
+      });
+      expect(result.structuredContent).toMatchObject({ labels: { ja: 'Japanese label' } });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['503', () => new Response(null, { status: 503 })],
+      ['403', () => new Response(null, { status: 403 })],
+      ['HTML', () => new Response('<html>Verification required</html>')],
+      ['API error', () => jsonResponse({ errors: [{ code: 'maintenance' }] })],
+      ['empty catalog', () => jsonResponse({ query: { wbcontentlanguages: {} } })],
+    ])('reports an unusable language list (%s) and retains the fallback', async (_, failure) => {
+      mockFetch.mockImplementation((url) =>
+        String(url).includes('wbcontentlanguages') ? failure() : jsonResponse(entity),
+      );
+      const result = await runToolContract(wikidataGetEntity, {
+        id: 'Q42',
+        fields: ['labels'],
+        languages: ['jp'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        labels: { jp: 'Multilingual label' },
+        notice: expect.stringContaining('unchecked'),
+      });
+      expect(textOf(result)).toContain('unchecked');
+    });
+
+    it('shares a refresh while independently cancelling one caller', async () => {
+      const service = makeService();
+      const response = Promise.withResolvers<Response>();
+      mockFetch.mockReturnValue(response.promise);
+      const first = new AbortController();
+      const second = new AbortController();
+      const cancelled = service.unrecognizedTermLanguages(['jp'], first.signal);
+      const remaining = service.unrecognizedTermLanguages(['ja', 'fr-ca'], second.signal);
+
+      first.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+      expect(mockFetch.mock.calls[0]?.[1]?.signal.aborted).toBe(false);
+      response.resolve(jsonResponse(termLanguages));
+      await expect(remaining).resolves.toEqual(['fr-ca']);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('aborts an abandoned refresh and lets the next caller retry', async () => {
+      const service = makeService();
+      mockFetch.mockImplementationOnce((_, init: RequestInit) => {
+        const response = Promise.withResolvers<Response>();
+        init.signal?.addEventListener('abort', () => response.reject(init.signal?.reason));
+        return response.promise;
+      });
+      respondOnceWith(termLanguages);
+      const caller = new AbortController();
+      const abandoned = service.unrecognizedTermLanguages(['jp'], caller.signal);
+
+      caller.abort();
+      await expect(abandoned).rejects.toMatchObject({ name: 'AbortError' });
+      expect(mockFetch.mock.calls[0]?.[1]?.signal.aborted).toBe(true);
+      await expect(
+        service.unrecognizedTermLanguages(['jp'], new AbortController().signal),
+      ).resolves.toEqual(['jp']);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('refreshes cached term codes after 24 hours', async () => {
+      const service = makeService();
+      const caller = new AbortController();
+      const now = vi.spyOn(Date, 'now');
+      try {
+        now.mockReturnValue(0);
+        respondOnceWith(termLanguages);
+        respondOnceWith({ query: { wbcontentlanguages: { mul: { code: 'mul' } } } });
+        await expect(service.unrecognizedTermLanguages(['ja'], caller.signal)).resolves.toEqual([]);
+        now.mockReturnValue(24 * 60 * 60 * 1000 - 1);
+        await expect(service.unrecognizedTermLanguages(['ja'], caller.signal)).resolves.toEqual([]);
+        now.mockReturnValue(24 * 60 * 60 * 1000);
+        await expect(service.unrecognizedTermLanguages(['ja'], caller.signal)).resolves.toEqual([
+          'ja',
+        ]);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
   });
 
   describe('entity lookup contracts', () => {
@@ -311,7 +453,9 @@ describe('WikidataRestService', () => {
       });
       expect(invalid.isError).toBe(true);
       expect(textOf(invalid)).toContain('invalid_property');
-      expect(textOf(invalid)).toContain('Every properties entry must be P followed by digits');
+      expect(textOf(invalid)).toContain(
+        'Supply each property as a bare P-ID, Wikidata property page URL',
+      );
       expect(mockFetch).not.toHaveBeenCalled();
 
       respondWithStatus(404, 'Not Found', '{"code":"resource-not-found"}');
@@ -1314,7 +1458,11 @@ describe('WikidataRestService', () => {
 
     it.each([
       ['http://www.wikidata.org/prop/direct/P31'],
-      ['https://www.wikidata.org/wiki/Q42'],
+      ['https://www.wikidata.org.example/wiki/Q42'],
+      ['https://www.wikidata.org/wiki/Q42/extra'],
+      ['https://www.wikidata.org/wiki/Property:Q42'],
+      ['https://www.wikidata.org/wiki/P356'],
+      ['https://www.wikidata.org/wiki/#Q42'],
       ['http://wikidata.org/entity/Q42'],
       ['https://www.wikidata.org/entity/'],
       ['wdt:P31'],
@@ -1324,6 +1472,16 @@ describe('WikidataRestService', () => {
     ])('leaves %j failing the strict format check', (input) => {
       const id = normalizeId(input);
       expect(isQId(id) || isPId(id)).toBe(false);
+    });
+
+    it.each([
+      ['https://www.wikidata.org/wiki/Q42', 'Q42'],
+      ['http://m.wikidata.org/wiki/Q42?uselang=en#P569', 'Q42'],
+      ['https://wikidata.org/wiki/Property:P356', 'P356'],
+      ['https://www.wikidata.org/wiki/Special:EntityPage/Q42', 'Q42'],
+      ['https://www.wikidata.org/wiki/Special:EntityPage/P356', 'P356'],
+    ])('maps the Wikidata page %j to %j', (input, expected) => {
+      expect(normalizeId(input)).toBe(expected);
     });
   });
 

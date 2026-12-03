@@ -84,6 +84,10 @@ export const wikidataSearchEntities = tool('wikidata_search_entities', {
                     'Match type: "label" for a direct label hit, "alias" for an alias hit.',
                   ),
                 language: z.string().describe('Language of the matched string.'),
+                text: z
+                  .string()
+                  .optional()
+                  .describe('Exact label or alias matched by Wikidata, when supplied.'),
               })
               .describe('Metadata about how this result matched the query.'),
           })
@@ -171,6 +175,7 @@ export const wikidataSearchEntities = tool('wikidata_search_entities', {
       match: {
         type: r.match?.type ?? 'label',
         language: r.match?.language ?? input.language,
+        ...(r.match?.text == null ? {} : { text: r.match.text }),
       },
     }));
 
@@ -237,7 +242,9 @@ export const wikidataSearchEntities = tool('wikidata_search_entities', {
       lines.push(`**ID:** ${item.id}`);
       if (item.description)
         lines.push(`**Description:** ${escapeMarkdownInline(item.description)}`);
-      lines.push(`**Match:** ${item.match.type} (${item.match.language})`);
+      const matched =
+        item.match.text === undefined ? '' : `: ${escapeMarkdownInline(item.match.text)}`;
+      lines.push(`**Match:** ${item.match.type} (${item.match.language})${matched}`);
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

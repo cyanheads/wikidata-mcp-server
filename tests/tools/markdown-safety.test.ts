@@ -131,6 +131,7 @@ describe('Markdown data fidelity', () => {
         propertyTotals: { P1: 1 },
         returnedCount: 1,
         rank: 'all',
+        identifiers: 'include',
         labelsResolved: false,
         statements: {
           P1: [
@@ -159,6 +160,7 @@ describe('Markdown data fidelity', () => {
         propertyTotals: { P1: 1 },
         returnedCount: 1,
         rank: 'all',
+        identifiers: 'include',
         labelsResolved: true,
         propertyLabels: { P1: hostile, P2: hostile, P3: hostile, P4: hostile },
         statements: {

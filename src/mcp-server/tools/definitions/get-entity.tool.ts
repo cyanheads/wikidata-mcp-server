@@ -152,7 +152,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       .string()
       .min(1)
       .describe(
-        'Q-ID (e.g., "Q76") or P-ID (e.g., "P31"), bare or as an entity URI or wd: form (e.g., "http://www.wikidata.org/entity/Q76", "wd:Q76"). Case-insensitive — normalized to uppercase.',
+        'Q-ID or P-ID, bare or as a Wikidata page URL, entity URI, or wd: form (e.g., "Q76", "https://www.wikidata.org/wiki/Q76", "http://www.wikidata.org/entity/Q76", "wd:Q76"). IDs are normalized to uppercase.',
       ),
     fields: z
       .array(FIELD_ENUM)
@@ -160,7 +160,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       .describe(
         'Fields to include. Options: "labels", "descriptions", "aliases", "statements", "sitelinks". ' +
           'Narrows the upstream fetch as well as the response, so a narrow selection is markedly cheaper. ' +
-          'Omit for all fields.',
+          'Omit or send an empty list for all fields.',
       ),
     languages: languageCodes([])
       .optional()
@@ -233,6 +233,12 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       .describe(
         'Which fields were requested. In outline mode these are the categories the outline covers, not data returned.',
       ),
+    unrecognizedLanguages: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Requested term-language codes Wikidata rejected before applying the multilingual fallback.',
+      ),
     sections: z
       .array(
         OUTLINE_VARIANT.shape.sections.element.describe(
@@ -258,6 +264,10 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       ),
   }),
 
+  enrichment: {
+    notice: z.string().optional().describe('Explains rejected or unchecked term-language codes.'),
+  },
+
   errors: [
     {
       reason: 'entity_not_found',
@@ -269,8 +279,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
       when: 'ID format is not recognized as a Q-ID or P-ID.',
-      recovery:
-        'Supply a valid Q-ID (Q followed by digits, e.g. Q76) or P-ID (P followed by digits, e.g. P31).',
+      recovery: 'Supply a Q-ID or P-ID, bare or as a Wikidata page URL, entity URI, or wd: form.',
     },
   ],
 
@@ -285,15 +294,16 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
     }
 
     const svc = getWikidataRestService();
+    const fields = input.fields?.length ? input.fields : undefined;
     ctx.log.info('Fetching Wikidata entity', {
       id,
-      fields: input.fields,
+      fields,
       languages: input.languages,
     });
 
     let entity: Awaited<ReturnType<typeof svc.fetchEntity>>;
     try {
-      entity = await svc.fetchEntity(id, ctx, input.fields);
+      entity = await svc.fetchEntity(id, ctx, fields);
     } catch (err) {
       if (isEntityNotFoundError(err)) {
         throw ctx.fail('entity_not_found', `No entity found for ID "${id}".`);
@@ -301,10 +311,28 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       throw err;
     }
 
-    // Determine which fields to include
-    const requestedFields = new Set<string>(
-      input.fields ?? ['labels', 'descriptions', 'aliases', 'statements', 'sitelinks'],
+    const requestedFields = new Set(fields ?? FIELD_ENUM.options);
+
+    const termMaps = [
+      requestedFields.has('labels') ? entity.labels : undefined,
+      requestedFields.has('descriptions') ? entity.descriptions : undefined,
+      requestedFields.has('aliases') ? entity.aliases : undefined,
+    ];
+    const fallbackLanguages = (input.languages ?? []).filter((language) =>
+      termMaps.some((map) => map?.mul !== undefined && map[language] === undefined),
     );
+    const unrecognized = fallbackLanguages.length
+      ? await svc.unrecognizedTermLanguages(fallbackLanguages, ctx.signal)
+      : [];
+    if (!unrecognized) {
+      ctx.enrich.notice(
+        `Wikidata's term-language list was unavailable. These codes went unchecked: ${fallbackLanguages.join(', ')}.`,
+      );
+    } else if (unrecognized.length > 0) {
+      ctx.enrich.notice(
+        `Wikidata did not recognize these term-language codes: ${unrecognized.join(', ')}. Use codes such as en or ja.`,
+      );
+    }
 
     /**
      * Narrows a language-keyed map to the requested languages, resolving each one through the
@@ -316,9 +344,9 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
     const filterLangs = <T>(map: Record<string, T> | undefined): Record<string, T> | undefined => {
       if (!map) return;
       if (!input.languages?.length) return map;
-      const filtered: Record<string, T> = {};
+      const filtered: Record<string, T> = Object.create(null);
       for (const lang of input.languages) {
-        const value = resolveLangValue(map, lang);
+        const value = unrecognized?.includes(lang) ? map[lang] : resolveLangValue(map, lang);
         if (value !== undefined) filtered[lang] = value;
       }
       return Object.keys(filtered).length ? filtered : undefined;
@@ -330,6 +358,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       ...(entity.id !== id ? { redirectedFrom: id } : {}),
       type: entity.type,
       fieldsReturned: [...requestedFields],
+      ...(unrecognized?.length ? { unrecognizedLanguages: unrecognized } : {}),
       ...(entity.data_type ? { data_type: entity.data_type } : {}),
     };
 
@@ -421,6 +450,9 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
     lines.push(
       `**Fields returned:** ${result.fieldsReturned.join(', ')} | **Response:** ${result.kind}`,
     );
+    if (result.unrecognizedLanguages) {
+      lines.push(`**Unrecognized languages:** ${result.unrecognizedLanguages.join(', ')}`);
+    }
 
     // Every entry of every returned category — the same entries structuredContent carries.
     if (result.labels) {

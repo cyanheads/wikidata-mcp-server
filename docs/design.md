@@ -140,7 +140,7 @@ Adjacent properties with real cross-server value that are **not** external IDs. 
 
 ## Workflow Analysis
 
-### `wikidata_get_entity` (1 upstream call)
+### `wikidata_get_entity` (entity fetch and conditional term-language check)
 
 | # | Call | Purpose |
 |:--|:-----|:--------|
@@ -165,9 +165,9 @@ Uses MediaWiki API (`wbgetentities`) rather than the REST API because the REST A
 | 1 | `GET /v1/entities/items/{id}/statements?property={pid}` (Q-IDs) or `GET /v1/entities/properties/{id}/statements` (P-IDs) | Fetch raw statement data — route by ID prefix |
 | 2 | `wbgetentities` batches of 50, at most 4 in flight | Resolve item QIDs and quantity units — main values, qualifiers, reference parts — and every P-ID the returned window names to human-readable labels |
 
-Step 2 needs the IDs step 1 returns, covers only the returned window (rank filter, then `limit`/`offset`), and runs only when the unlabelled page fits the byte budget — an over-budget page is outlined without it. It shares the label lookup's single 50 s deadline.
+Step 2 needs the IDs step 1 returns, covers only the returned window (identifier selection, rank, then `limit`/`offset`), and runs only when the unlabelled page fits the byte budget — an over-budget page is outlined without it. It shares the label lookup's single 50 s deadline.
 
-### `wikidata_resolve_external_id` (1 REST call, then 2 SPARQL calls in parallel)
+### `wikidata_resolve_external_id` (property check, parallel graph lookups and conditional term-language check)
 
 | # | Call | Purpose |
 |:--|:-----|:--------|
@@ -179,6 +179,8 @@ Step 1 is a gate, and a non-`external-id` property makes step 2 pointless (the S
 Uses SPARQL because the REST API has no "get entity by external ID value" endpoint.
 
 ### `wikidata_sparql_query` (1 SPARQL call, pass-through)
+
+The text table uses WDQS prefixes for statement, value and reference IRIs when the shortened term expands to the same IRI. Other IRIs keep their full spelling. Structured bindings retain the original IRIs.
 
 Raw SPARQL forwarded to the endpoint; the result is read at most 4,000 rows deep and 8 MiB in body size (see the tool design). Hard 60s server timeout; the client timeout defaults to 30s and is capped at `WIKIDATA_SPARQL_TIMEOUT_MS` (at most 55s) so the error is from our side, and it is one deadline across retries and backoff. Error responses are Java stack traces from Blazegraph — the service layer must parse/strip these down to the meaningful error line. A 400 or 422 HTML page comes from a proxy in front of the Query Service, not a report on the query: it is ServiceUnavailable, named by its `<title>`, never its markup.
 
@@ -197,7 +199,7 @@ Raw SPARQL forwarded to the endpoint; the result is read at most 4,000 rows deep
 - `limit: number` — default `10`; no schema maximum, a larger value is served at the endpoint's 500-per-page maximum with a notice (`WIKIDATA_CLAMP_LIMITS=false` rejects it)
 - `offset: number` — 0–9,999, default `0`; the endpoint serves only the first 10,000 ranked results
 
-**Output:** `{ results: Array<{ id, label, description, match }> }` where `match` conveys whether it was a label or alias match and in which language. The API returns no total count, so paging is by `nextOffset`: send it as `offset` until a page returns no results or no `nextOffset`.
+**Output:** `{ results: Array<{ id, label, description, match }> }` where `match` conveys whether it was a label or alias match and in which language. Its optional `text` preserves the matched spelling independently of the display label. The API returns no total count, so paging is by `nextOffset`: send it as `offset` until a page returns no results or no `nextOffset`.
 
 **Enrichment:** `effectiveQuery`, `searchType`, `language`, `shown`, `cap` (always); `truncated` (the page filled its limit); `nextOffset` (`offset + limit`, on every page with results while it stays below 10,000 — it marks where to continue, not that more exist, since a short page can still be followed by more); `notice` (every applicable case in one: no matches, results that ended before the offset, a full page, the 10,000-result window, a clamped `limit`).
 
@@ -217,11 +219,11 @@ Raw SPARQL forwarded to the endpoint; the result is read at most 4,000 rows deep
 **Routing:** Q-IDs → `GET /v1/entities/items/{id}`. P-IDs → `GET /v1/entities/properties/{id}`. The items endpoint returns HTTP 400 for P-IDs; routing must be done by ID prefix before the request.
 
 **Input schema:**
-- `id: string` — Q-ID (e.g., `"Q76"`) or P-ID (e.g., `"P31"`), bare or as an entity URI or `wd:` form. Case-insensitive, normalized to uppercase.
-- `fields: array<enum('labels','descriptions','aliases','statements','sitelinks')>` — optional; omit for all fields. Forwarded to `?_fields=`, so it narrows the fetch as well as the response.
+- `id: string` — Q-ID (e.g., `"Q76"`) or P-ID (e.g., `"P31"`), bare or as a Wikidata page URL, entity URI or `wd:` form. Case-insensitive, normalized to uppercase.
+- `fields: array<enum('labels','descriptions','aliases','statements','sitelinks')>` — optional. Omission and an empty list select all categories. A nonempty list is forwarded to `?_fields=`, so it narrows the fetch as well as the response.
 - `languages: array<string>` — optional language filter for labels/descriptions/aliases; omit, or send `[]`, for all languages. Client-side: the entity endpoint has no language parameter. Shared language-code schema; blank entries are dropped.
 
-**Output:** Entity data with the requested fields. When an ID redirects, the entity, statements and sitelinks tools return the canonical `id` and the requested `redirectedFrom`. The entity resource also uses the canonical ID in its heading and link. Entity `statements` preserve the raw qualifier and reference structure. Properties include `data_type`, and items can include `sitelinks`.
+**Output:** Entity data with the requested fields. When a requested term needs the multilingual fallback, the tool consults Wikidata’s term-language list. It names rejected codes in `unrecognizedLanguages` and discloses an unavailable list in a notice. When an ID redirects, the entity, statements and sitelinks tools return the canonical `id` and the requested `redirectedFrom`. The entity resource also uses the canonical ID in its heading and link. Entity `statements` preserve the raw qualifier and reference structure. Properties include `data_type`, and items can include `sitelinks`.
 
 Over the byte budget the response switches to `kind: "outline"` — the field categories with their sizes, largest first — and `retrieval_notice` names how to fetch each one. Sections are field categories rather than top-level result keys, since an outline naming `id` or `fieldsReturned` would advertise a re-call `fields` rejects.
 
@@ -245,7 +247,7 @@ Both checks go through `sizeOf`, the same serialization and UTF-8 byte count the
 **Purpose:** Resolve a batch of QIDs/PIDs to their human-readable labels and descriptions. Cheap and fast — returns no claim data. Designed for the common agent pattern of having a set of QIDs (e.g., from a SPARQL query) and needing to display them.
 
 **Input schema:**
-- `ids: array<string>` — 1–10,000 entries; Q-IDs or P-IDs, bare (`Q76`), as an entity URI (`http://www.wikidata.org/entity/Q76`), or as `wd:Q76`. Duplicates count once, and the first 500 distinct IDs resolve.
+- `ids: array<string>` — 1–10,000 entries; Q-IDs or P-IDs, bare (`Q76`), as an entity URI (`http://www.wikidata.org/entity/Q76`), a Wikidata page URL, or `wd:Q76`. Duplicates count once, and the first 500 distinct IDs resolve.
 - `languages: array<string>` — up to 50 Wikidata language codes; default `['en']`, which `[]` also gets. Shared language-code schema; blank entries are dropped.
 
 **Output:** `{ entities, found, notFound, invalid?, deferredIds?, languages, unrecognizedLanguages? }`. Each found ID maps to labels and descriptions keyed by the requested languages. `languages` echoes the normalized selection. `unrecognizedLanguages` lists codes rejected by Wikidata, once in request order. If all are rejected, found entities have empty term maps. `invalid` lists malformed IDs. `deferredIds` holds distinct IDs past the first 500 in input order for a follow-up call.
@@ -274,19 +276,20 @@ Both arrive as HTTP 200 — the error rides in the body, not the status.
 **Purpose:** Get specific property claims for an entity with full qualifier and reference detail, with item QIDs and quantity units resolved to human-readable labels inline. Designed for fact verification — "what does Wikidata say about this entity's {property}?".
 
 **Input schema:**
-- `id: string` — Q-ID of the item or P-ID of a property, bare or as an entity URI or `wd:` form. Routes to `/v1/entities/items/{id}/statements` for Q-IDs and `/v1/entities/properties/{id}/statements` for P-IDs.
+- `id: string` — Q-ID of the item or P-ID of a property, bare or as a Wikidata page URL, entity URI or `wd:` form. Routes to `/v1/entities/items/{id}/statements` for Q-IDs and `/v1/entities/properties/{id}/statements` for P-IDs.
 - `properties: array<string>` — P-IDs to fetch (e.g., `["P31", "P569", "P27"]`); omit for all properties. Unfiltered, a well-connected item overflows — see below.
 - `language: string` — language for label resolution, default `'en'`. Shared language-code schema.
 - `resolve_labels: boolean` — resolve item QIDs, quantity unit QIDs, and the P-IDs the statements name to labels at every level, default `true`
+- `identifiers: enum('include', 'exclude', 'only')` selects all properties (default), skips external-ID properties, or keeps only those properties. The selection is echoed on full and outline responses. An explicitly selected property excluded by datatype is named in a notice and omitted from totals.
 - `rank: enum('all', 'best')` — default `'all'`. `'best'` keeps, per property, its preferred statements when it has any, otherwise its normal ones, never deprecated ones: the truthy statements SPARQL's `wdt:` reads. Applied before every count, the window, the outline check, and labels.
 - `limit: number` — statements returned per property, default `10`, minimum `1`; a larger value is served at the 500-per-property cap with a notice (`WIKIDATA_CLAMP_LIMITS=false` rejects it)
 - `offset: number` — statements skipped in each property before its window, default `0`
 
 **Output:** Map of property ID → array of statements, each property cut to `statements.slice(offset, offset + limit)` in upstream order. Each statement includes `id`, `rank`, `value`, `qualifiers` (`[{ property, value }]`), and `references` — one entry per upstream reference in upstream order, each `{ parts: [{ property, value }] }` (the upstream `hash` is not carried). With `resolve_labels: true`, item values and quantity units at every level — main value, qualifiers, reference parts — and every P-ID the window names go into one deduplicated `wbgetentities` batch: an item value gains `label`, a quantity gains `unitLabel` beside its unchanged `unit`, and `propertyLabels` maps each P-ID — statement keys, qualifier and reference-part properties, property-typed values — to its label. A QID or P-ID absent from the batch response stays bare; with `resolve_labels: false` no label call is made.
 
-`propertyTotals` counts statements after rank selection and before paging. It includes zeroes for explicitly requested properties absent from the entity and for present properties with only deprecated claims under `rank: "best"`. The notice distinguishes those cases. `statementCount` counts selected claims across all pages, `returnedCount` counts this page, and `propertyCount` counts the returned groups or outline sections. `nextOffset` continues all properties in full mode while any has another page. An unsupported term language leaves the statements available with `labelsResolved: false` and a notice.
+`propertyTotals` counts statements after identifier and rank selection and before paging. It includes zeroes for explicitly requested properties absent from the entity and for present properties with only deprecated claims under `rank: "best"`. The notice distinguishes those cases. `statementCount` counts selected claims across all pages, `returnedCount` counts this page, and `propertyCount` counts the returned groups or outline sections. `nextOffset` continues all properties in full mode while any has another page. An unsupported term language leaves the statements available with `labelsResolved: false` and a notice.
 
-Over the byte budget the response switches to `kind: "outline"` — every P-ID on the page with its serialized size, largest first — and the caller re-calls with the same `id`, `limit`, `offset`, and `rank` plus `properties:[…]`. As of 2026-11-15, unfiltered Q30 carries 475 properties across 1,766 statements, far more than fits the budget, so the call returns an outline. Sections are the statement map's own keys, so they are already P-IDs — the vocabulary `properties` takes — and the outline needs no new input parameter. The budget decision is made once, on the windowed page after normalization and before label resolution, and labels never reverse it: a page over budget is outlined at its unlabelled sizes without a `wbgetentities` request (an unfiltered Q30 would otherwise send over 1,000 QIDs in dozens of batches only to discard them), and a page that fits is returned with its labels even when they carry it past 24,000 bytes (+8–12% on the largest fitting selections of Q30, Q42, and Q183). Measuring again after labelling made the outline a loop — a selection sized to fit from the outline came back over budget once labelled, as the same outline. Each section is sized as the UTF-8 bytes its window adds to a response (`{"P31":[…]}`, key and punctuation included), so sizes are additive upper bounds and any selection summing to the budget or less returns statements at the same `limit`, `offset`, and `rank`. The `retrieval_notice` names one such set as a literal `properties:[…]` array, packed largest-first — never the largest sections, which on a major item each overflow alone. A page whose statements sit under a single P-ID is returned at its window even when oversized: below two sections there is nothing to choose between, and the only re-call an outline could offer would return the same bytes; `limit` is the lever there. `labelsResolved` reports what happened rather than echoing `resolve_labels`: it is false on an outline, which fetches no labels, and when the label service does not answer (unavailable, rate-limiting, or past its deadline). Every window sends a label batch for its P-IDs, so that case returns the statements unlabelled with a notice rather than failing a call whose statements arrived. Splitting one property's statement list into outline sections is out of scope; `limit` and `offset` page it.
+Over the byte budget the response switches to `kind: "outline"` — every P-ID on the page with its serialized size, largest first — and the caller re-calls with the same `id`, `limit`, `offset`, `rank`, and `identifiers` plus `properties:[…]`. As of 2026-11-15, unfiltered Q30 carries 475 properties across 1,766 statements, far more than fits the budget, so the call returns an outline. Sections are the statement map's own keys, so they are already P-IDs — the vocabulary `properties` takes — and the outline needs no new input parameter. The budget decision is made once, on the windowed page after normalization and before label resolution, and labels never reverse it: a page over budget is outlined at its unlabelled sizes without a `wbgetentities` request (an unfiltered Q30 would otherwise send over 1,000 QIDs in dozens of batches only to discard them), and a page that fits is returned with its labels even when they carry it past 24,000 bytes (+8–12% on the largest fitting selections of Q30, Q42, and Q183). Measuring again after labelling made the outline a loop — a selection sized to fit from the outline came back over budget once labelled, as the same outline. Each section is sized as the UTF-8 bytes its window adds to a response (`{"P31":[…]}`, key and punctuation included), so sizes are additive upper bounds and any selection summing to the budget or less returns statements at the same `limit`, `offset`, and `rank`. The `retrieval_notice` names one such set as a literal `properties:[…]` array, packed largest-first — never the largest sections, which on a major item each overflow alone. A page whose statements sit under a single P-ID is returned at its window even when oversized: below two sections there is nothing to choose between, and the only re-call an outline could offer would return the same bytes; `limit` is the lever there. `labelsResolved` reports what happened rather than echoing `resolve_labels`: it is false on an outline, which fetches no labels, and when the label service does not answer (unavailable, rate-limiting, or past its deadline). Every window sends a label batch for its P-IDs, so that case returns the statements unlabelled with a notice rather than failing a call whose statements arrived. Splitting one property's statement list into outline sections is out of scope; `limit` and `offset` page it.
 
 Statement value normalization by data type:
 - `wikibase-item` values: `{ qid, label }` (label resolved if `resolve_labels: true`)
@@ -301,8 +304,8 @@ Statement value normalization by data type:
 
 **Errors:**
 - `entity_not_found` (`NotFound`): no item at this QID — HTTP 404 (unassigned) or HTTP 400 (out of range), same as `wikidata_get_entity`
-- `invalid_id` (`ValidationError`): ID is not a valid Q-ID or P-ID format
-- `invalid_property` (`ValidationError`): a `properties` entry is not P+digits format. Validated before the fetch, naming every offending entry — a malformed entry is the only thing the REST `?property=` filter answers with HTTP 400, so rejecting it here keeps that status unambiguous for `entity_not_found`.
+- `invalid_id` (`ValidationError`): input does not normalize to a Q-ID or P-ID
+- `invalid_property` (`ValidationError`): a `properties` entry does not normalize to a P-ID. Validated before the fetch, naming every offending entry — a malformed entry is the only thing the REST `?property=` filter answers with HTTP 400, so rejecting it here keeps that status unambiguous for `entity_not_found`.
 
 A well-formed but unassigned P-ID (`P9999999`) is not an error — it returns an empty result, the honest answer to "this entity has no such statements".
 
@@ -315,7 +318,7 @@ A well-formed but unassigned P-ID (`P9999999`) is not an error — it returns an
 **Purpose:** Get Wikipedia and Wikimedia project article URLs for an entity. A sitelink maps a site code (e.g., `enwiki`) to a Wikipedia article title and URL. Used to find the Wikipedia page for an entity, or all Wikimedia pages across languages.
 
 **Input schema:**
-- `id: string` — Q-ID, bare or as an entity URI or `wd:` form
+- `id: string` — Q-ID, bare or as a Wikidata page URL, entity URI or `wd:` form
 - `sites: array<string>` — optional filter to specific site codes (e.g., `["enwiki", "frwiki", "dewiki"]`), matched in any case with surrounding whitespace ignored; omit for all sitelinks
 - `wikis_only: boolean` — return Wikipedia language editions, default `false`. Match the sitelink URL's `<subdomain>.wikipedia.org` hostname, including legacy site codes such as `be_x_oldwiki`, and exclude the language-independent `abstractwiki` site.
 
@@ -370,12 +373,12 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 **Input schema:**
 - `property: string` — P-ID of the external ID property (e.g., `"P356"` for DOI, `"P698"` for PubMed ID, `"P496"` for ORCID, `"P10283"` for OpenAlex ID)
 - `value: string` — the external ID value (e.g., `"10.1038/nature01234"`)
-- `language: string` — language for label/description, default `'en'`. Shared language-code schema. A match with no label in that language returns its `mul` label.
+- `language: string` — language for label/description, default `'en'`. Shared language-code schema. The entity and resolver tools check missing terms against the 24-hour term-language cache before substituting `mul`. Rejected codes appear in `unrecognizedLanguages`. If Wikidata cannot supply the list, a notice discloses the unchecked fallback.
 
-**Output:** `{ match, property, value, unavailableGraphs?, multipleMatches? }`. `match` is `{ id, label, description, url, rank }` — QID, display name, description, Wikidata entity page URL, and the rank of the statement the entity holds the identifier through (`deprecated` usually means a retired or mistaken ID) — or `null` when no match found (not an error — clean absence signal). A null match is not proof of absence: the Query Service lags the live wiki, so it can mean "not yet indexed", and a graph named in `unavailableGraphs` was not searched. The `match` field's description says so, since that ambiguity decides whether a caller retries. `multipleMatches` (`{ id, label, rank }`, at most 5) is present, with `match` null, when more than one entity claims the identifier at the same rank tier; a `notice` says when more than 5 claim it. `unavailableGraphs` (`wikidata_main`, `scholarly_articles`) names a graph that did not answer; the result then covers the other graph only.
+**Output:** `{ match, property, value, unavailableGraphs?, multipleMatches?, unrecognizedLanguages?, notice? }`. `match` is `{ id, label, description, url, rank }` — QID, display name, description, Wikidata entity page URL, and the rank of the statement the entity holds the identifier through (`deprecated` usually means a retired or mistaken ID) — or `null` when no match found (not an error — clean absence signal). A null match is not proof of absence: the Query Service lags the live wiki, so it can mean "not yet indexed", and a graph named in `unavailableGraphs` was not searched. The `match` field's description says so, since that ambiguity decides whether a caller retries. `multipleMatches` (`{ id, label, rank }`, at most 5) is present, with `match` null, when more than one entity claims the identifier at the same rank tier; a `notice` says when more than 5 claim it. `unavailableGraphs` (`wikidata_main`, `scholarly_articles`) names a graph that did not answer; the result then covers the other graph only.
 
 **Errors:**
-- `invalid_property` (`ValidationError`): `property` is not in P+digits format. A pure format check, run before any upstream call.
+- `invalid_property` (`ValidationError`): `property` does not normalize to a P-ID. A pure format check, run before any upstream call.
 - `not_external_id_property` (`ValidationError`): the P-ID does not exist on Wikidata, or it exists but its `data_type` is not `external-id` (e.g. `P31`, an item-valued property). One reason covers both — the caller's fix is the same either way, supply a different property.
 
 **Annotations:** `readOnlyHint: true`, `openWorldHint: true`
@@ -389,6 +392,7 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 **Value normalization:** Wikidata stores some external IDs in a canonical form that differs from user input. The value is trimmed, then a resolver-prefix strip runs on it, feeding the bare identifier into the per-property cases:
 - **Surrounding whitespace:** trimmed for every property, before the strip and again after it (a `doi: ` label leaves a space). Without a trim ahead of the switch a padded DOI or IMDb ID reaches the SPARQL literal intact and answers a confident `match: null` for an identifier that resolves. The trim precedes the strip because the resolver patterns are `^`-anchored — a padded URL would not match, and the prefix would survive into the query.
 - **Resolver prefixes:** stripped in any case, with `https://`, `http://`, or no scheme, per property: `doi.org/`, `dx.doi.org/`, `www.doi.org/`, and `doi:` for P356; `pubmed.ncbi.nlm.nih.gov/`, `www.ncbi.nlm.nih.gov/pubmed/`, and `PMID:` for P698; `orcid.org/`, `www.orcid.org/`, and `orcid:` for P496; `openalex.org/` and `api.openalex.org/` with an optional entity path for P10283; the title, name, company, and event pages of `imdb.com`, `www.imdb.com`, and `m.imdb.com` for P345. DOIs and PMIDs are routinely copy-pasted or API-returned in resolver-URL form. Ordering is load-bearing: ORCID's reformat is gated on a length-16 check that URL text always defeats, so stripping after the per-property step would leave a URL-prefixed *unhyphenated* ORCID silently unformatted.
+- **ISBN-10 (P957) and ISBN-13 (P212):** Retain the trimmed input first. For a valid ISBN of the selected scheme, try deduplicated hyphenated and compact forms, including when input has an ISBN label.
 - **DOI (P356):** Stored uppercase (e.g., `10.1038/NATURE01234`); the value is uppercased. A trailing slash is kept, since a DOI suffix can legitimately end in one.
 - **PubMed ID (P698):** Stored as plain integer string; a trailing slash is dropped.
 - **ORCID (P496):** Stored with hyphens in the `0000-0000-0000-000X` format, check character uppercase: the value is regrouped with hyphens and the `X` uppercased; a trailing slash is dropped.

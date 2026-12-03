@@ -3,7 +3,8 @@
  * @module services/wikidata/wikidata-rest-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { addAbortListener } from 'node:events';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { serviceUnavailable, timeout, validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -24,6 +25,17 @@ import type {
 
 const REST_BASE = 'https://www.wikidata.org/w/rest.php/wikibase/v1';
 const MW_API_BASE = 'https://www.wikidata.org/w/api.php';
+const TERM_LANGUAGES_URL = `${MW_API_BASE}?action=query&meta=wbcontentlanguages&wbclcontext=term&format=json&formatversion=2`;
+const TERM_LANGUAGES_TTL_MS = 24 * 60 * 60 * 1000;
+const TERM_LANGUAGES_RESPONSE = z.object({
+  query: z.object({ wbcontentlanguages: z.record(z.string(), z.object({ code: z.string() })) }),
+});
+
+type TermLanguagesRefresh = {
+  controller: AbortController;
+  result: Promise<ReadonlySet<string> | undefined>;
+  waiters: number;
+};
 
 /**
  * Most `wbgetentities` batches the process keeps in flight, across every `fetchLabels` caller.
@@ -105,11 +117,12 @@ export function isPId(id: string): boolean {
  * characters.
  */
 const ENTITY_ID_PREFIX = /^(?:https?:\/\/www\.wikidata\.org\/entity\/|wd:)/i;
+const ENTITY_PAGE_URL =
+  /^https?:\/\/(?:(?:www|m)\.)?wikidata\.org\/wiki\/(?:(Q\d+)|Property:(P\d+)|Special:EntityPage\/([QP]\d+))(?:[?#].*)?$/i;
 
 /**
  * Normalizes a Q/P-ID to its bare uppercase form, trimming surrounding whitespace and one
- * leading entity URI or `wd:` prefix (` q76 ` → `Q76`, `wd:Q42` and
- * `http://www.wikidata.org/entity/Q42` → `Q42`).
+ * leading entity URI or `wd:` prefix, or extracting the ID from a Wikidata page URL.
  *
  * Every ID-format call site inherits this: the tools and the entity resource all run their
  * `isQId`/`isPId` check on a `normalizeId()` result, so incidental whitespace or a SPARQL result
@@ -118,7 +131,7 @@ const ENTITY_ID_PREFIX = /^(?:https?:\/\/www\.wikidata\.org\/entity\/|wd:)/i;
  * `normalizeId` first.
  */
 export function normalizeId(id: string): string {
-  return id.trim().replace(ENTITY_ID_PREFIX, '').toUpperCase();
+  return id.trim().replace(ENTITY_PAGE_URL, '$1$2$3').replace(ENTITY_ID_PREFIX, '').toUpperCase();
 }
 
 /** The HTTP status `fetchWithTimeout` records on a non-2xx rejection. */
@@ -192,6 +205,8 @@ function searchRejection(err: unknown, params: URLSearchParams) {
 export class WikidataRestService {
   private readonly userAgent: string;
   private readonly restTimeoutMs: number;
+  private termLanguages?: { codes: ReadonlySet<string>; expiresAt: number };
+  private termLanguagesRefresh: TermLanguagesRefresh | undefined;
 
   constructor(_config: AppConfig, _storage: StorageService) {
     const serverCfg = getServerConfig();
@@ -204,6 +219,82 @@ export class WikidataRestService {
       'User-Agent': this.userAgent,
       Accept: 'application/json',
     };
+  }
+
+  /**
+   * Checks term codes in input order. Returns undefined when the upstream catalog is unavailable.
+   * A shared refresh is cancelled only after its last caller leaves.
+   */
+  async unrecognizedTermLanguages(
+    languages: readonly string[],
+    signal: AbortSignal,
+  ): Promise<string[] | undefined> {
+    signal.throwIfAborted();
+    const cached = this.termLanguages;
+    if (cached && Date.now() < cached.expiresAt) {
+      return languages.filter((language) => !cached.codes.has(language));
+    }
+
+    if (!this.termLanguagesRefresh) {
+      const controller = new AbortController();
+      this.termLanguagesRefresh = {
+        controller,
+        result: this.refreshTermLanguages(controller.signal).finally(() => {
+          if (this.termLanguagesRefresh?.controller === controller) {
+            this.termLanguagesRefresh = undefined;
+          }
+        }),
+        waiters: 0,
+      };
+    }
+    const refresh = this.termLanguagesRefresh;
+    refresh.waiters++;
+    const cancelled = Promise.withResolvers<never>();
+    const abortListener = addAbortListener(signal, () => cancelled.reject(signal.reason));
+    try {
+      const codes = await Promise.race([refresh.result, cancelled.promise]);
+      signal.throwIfAborted();
+      return codes && languages.filter((language) => !codes.has(language));
+    } finally {
+      abortListener[Symbol.dispose]();
+      refresh.waiters--;
+      if (refresh.waiters === 0 && this.termLanguagesRefresh === refresh) {
+        this.termLanguagesRefresh = undefined;
+        refresh.controller.abort();
+      }
+    }
+  }
+
+  private async refreshTermLanguages(
+    signal: AbortSignal,
+  ): Promise<ReadonlySet<string> | undefined> {
+    try {
+      const response = await fetch(TERM_LANGUAGES_URL, {
+        headers: this.headers,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(this.restTimeoutMs)]),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return undefined;
+      }
+      const catalog = TERM_LANGUAGES_RESPONSE.safeParse(await response.json());
+      signal.throwIfAborted();
+      if (!catalog.success) return undefined;
+      const codes = new Set(Object.keys(catalog.data.query.wbcontentlanguages));
+      if (codes.size === 0) return undefined;
+      this.termLanguages = { codes, expiresAt: Date.now() + TERM_LANGUAGES_TTL_MS };
+      return codes;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        error instanceof TypeError ||
+        error instanceof SyntaxError ||
+        (error instanceof Error && error.name === 'TimeoutError')
+      ) {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   /**

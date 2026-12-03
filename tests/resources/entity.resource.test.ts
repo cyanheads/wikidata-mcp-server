@@ -180,6 +180,7 @@ describe('wikidataEntityResource', () => {
     expect(result).toContain('instance of');
     expect(result).toContain('Property');
     expect(result).toContain('wikibase-item');
+    expect(result).toContain('https://www.wikidata.org/wiki/Property:P31');
   });
 
   it('throws ValidationError for a malformed ID', async () => {

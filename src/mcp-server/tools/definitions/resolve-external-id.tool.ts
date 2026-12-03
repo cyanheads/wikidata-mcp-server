@@ -6,12 +6,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, serializationError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { parse as parseIsbn } from 'isbn3';
 import { DEFAULT_LANGUAGE, languageCode } from '@/mcp-server/tools/language-code.js';
 import { isUpstreamUnavailable } from '@/mcp-server/tools/upstream-unavailable.js';
 import type { SparqlBinding } from '@/services/wikidata/types.js';
 import {
   getWikidataRestService,
   isEntityNotFoundError,
+  isPId,
+  normalizeId,
 } from '@/services/wikidata/wikidata-rest-service.js';
 import {
   getWikidataSparqlService,
@@ -95,10 +98,26 @@ function openAlexForms(value: string): string[] {
   return [value, `${flipped}${value.slice(1)}`];
 }
 
+/** Same-scheme ISBN variants, with the trimmed input first to preserve existing exact matches. */
+function isbnForms(given: string, scheme: '10' | '13'): string[] {
+  const label = /^ISBN(?:-(10|13))?(?:\s*:\s*|\s+)/i.exec(given);
+  const declaredScheme = label?.[1];
+  if (declaredScheme && declaredScheme !== scheme) return [given];
+
+  const compact = given.slice(label?.[0].length ?? 0).replace(/[-\s]/g, '');
+  const isbn = (scheme === '13' ? /^\d{13}$/ : /^\d{9}[\dXx]$/).test(compact)
+    ? parseIsbn(compact)
+    : null;
+  if (!isbn) return [given];
+  if (scheme === '13') return [...new Set([given, isbn.isbn13h, isbn.isbn13])];
+  if (isbn.isbn10h && isbn.isbn10) return [...new Set([given, isbn.isbn10h, isbn.isbn10])];
+  return [given];
+}
+
 /**
  * The forms of `value` to look up for `property`, in the order they are tried: the first is the
- * value searched, and a later one matters only when no claimant holds an earlier one. Every
- * property but P10283, and P345 for a numbered ceremony, has one form.
+ * value searched, and a later one matters only when no claimant holds an earlier one. OpenAlex,
+ * numbered IMDb ceremonies, and ISBNs can search more than one form.
  *
  * The value is trimmed, a known resolver prefix stripped, and the remainder trimmed again — the
  * first trim because the prefixes are `^`-anchored, the second for the space a label prefix like
@@ -130,6 +149,10 @@ export function normalizeExternalId(property: string, value: string): string[] {
       return [GROUPED_ISNI.test(given) ? given.replaceAll(' ', '') : given];
     case 'P818':
       return [bare !== given && ARXIV_ID.test(bare) ? bare : given];
+    case 'P212':
+      return isbnForms(given, '13');
+    case 'P957':
+      return isbnForms(given, '10');
     default:
       return [given];
   }
@@ -177,7 +200,8 @@ interface LookupRow {
   /** Index into the looked-up forms of the one this row matched. */
   form: number;
   id: string;
-  label: string;
+  label: string | undefined;
+  multilingualLabel: string | undefined;
   rank: StatementRank;
   /**
    * The rank tier the claim falls in: 0 for a best-rank statement — exactly the statements the
@@ -208,7 +232,8 @@ function decodeRow(binding: Record<string, SparqlBinding>): LookupRow {
     form,
     rank,
     tier: best === 'true' ? 0 : rank === 'deprecated' ? 2 : 1,
-    label: binding.itemLabel?.value ?? binding.mulLabel?.value ?? '',
+    label: binding.itemLabel?.value,
+    multilingualLabel: binding.mulLabel?.value,
     description: binding.itemDescription?.value ?? '',
   };
 }
@@ -241,7 +266,7 @@ const claimantLine = (entry: { id: string; label: string; rank: StatementRank })
 export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
   title: 'Resolve Wikidata External ID',
   description:
-    'Look up a Wikidata entity by an external identifier such as a DOI, PubMed ID, ORCID iD, OpenAlex ID, or IMDb ID. Returns match=<entity> on success, match=null when not found, and match=null with multipleMatches populated when a Wikidata data integrity issue causes more than one entity to claim the same external ID. The identifier matches through statements of every rank — entities holding it at best rank first, then at another non-deprecated rank, then deprecated — and each match reports the rank of the statement it was found through. The lookup searches both the main Wikidata graph and the scholarly-article graph, where scholarly articles and the DOIs and PubMed IDs on them live; when one does not answer, the result covers the other, with unavailableGraphs naming the one missed. Common cross-server join use cases: CrossRef DOI → Wikidata paper QID (P356), PubMed PMID → Wikidata paper QID (P698), ORCID → author QID (P496), OpenAlex ID → entity QID (P10283). The property must be one whose Wikidata data type is external-id — item-valued or media properties (e.g. P31 instance-of, P18 image) are rejected rather than returning an empty match. Known value forms are normalized automatically. Surrounding whitespace is trimmed. Resolver prefixes are stripped, in any case and with https://, http://, or no scheme: doi.org/, dx.doi.org/, www.doi.org/, and doi: for DOIs; pubmed.ncbi.nlm.nih.gov/, www.ncbi.nlm.nih.gov/pubmed/, and PMID: for PubMed IDs; orcid.org/, www.orcid.org/, and orcid: for ORCID iDs; openalex.org/ and api.openalex.org/ with an optional entity path for OpenAlex IDs; and the title, name, company, and event pages of imdb.com, www.imdb.com, and m.imdb.com for IMDb IDs; ror.org/ for ROR; and arxiv.org/abs/ or arXiv: for arXiv. PMC is stripped from numeric PMCIDs, and ISNI values displayed in four space-separated groups are compacted. DOIs are uppercased, ORCID iDs regrouped with hyphens and an uppercase X check character, and IMDb IDs lowercased. An OpenAlex ID is stored with its entity letter in either case, so it is tried as given and then with that letter in the other case.',
+    'Look up a Wikidata entity by an external identifier such as a DOI, PubMed ID, ORCID iD, OpenAlex ID, or IMDb ID. Returns match=<entity> on success, match=null when not found, and match=null with multipleMatches populated when a Wikidata data integrity issue causes more than one entity to claim the same external ID. The identifier matches through statements of every rank — entities holding it at best rank first, then at another non-deprecated rank, then deprecated — and each match reports the rank of the statement it was found through. The lookup searches both the main Wikidata graph and the scholarly-article graph, where scholarly articles and the DOIs and PubMed IDs on them live; when one does not answer, the result covers the other, with unavailableGraphs naming the one missed. Common cross-server join use cases: CrossRef DOI → Wikidata paper QID (P356), PubMed PMID → Wikidata paper QID (P698), ORCID → author QID (P496), OpenAlex ID → entity QID (P10283). The property must be one whose Wikidata data type is external-id — item-valued or media properties (e.g. P31 instance-of, P18 image) are rejected rather than returning an empty match. Known value forms are normalized automatically. Surrounding whitespace is trimmed. Resolver prefixes are stripped, in any case and with https://, http://, or no scheme: doi.org/, dx.doi.org/, www.doi.org/, and doi: for DOIs; pubmed.ncbi.nlm.nih.gov/, www.ncbi.nlm.nih.gov/pubmed/, and PMID: for PubMed IDs; orcid.org/, www.orcid.org/, and orcid: for ORCID iDs; openalex.org/ and api.openalex.org/ with an optional entity path for OpenAlex IDs; and the title, name, company, and event pages of imdb.com, www.imdb.com, and m.imdb.com for IMDb IDs; ror.org/ for ROR; and arxiv.org/abs/ or arXiv: for arXiv. PMC is stripped from numeric PMCIDs, and ISNI values displayed in four space-separated groups are compacted. DOIs are uppercased, ORCID iDs regrouped with hyphens and an uppercase X check character, and IMDb IDs lowercased. An OpenAlex ID is stored with its entity letter in either case, so it is tried as given and then with that letter in the other case. Valid ISBN-13 (P212) and ISBN-10 (P957) inputs are tried as given first, followed by hyphenated and compact forms of the same scheme.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -249,18 +274,18 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
       .string()
       .min(1)
       .describe(
-        `P-ID of the external identifier property, whose Wikidata data type must be external-id (e.g., "P356" for DOI, "P698" for PubMed ID, "P496" for ORCID, "P10283" for OpenAlex ID, "P345" for IMDb ID). Properties of any other data type are rejected — check an unfamiliar P-ID's data type with wikidata_get_entity.`,
+        `P-ID of the external identifier property, bare or as a Wikidata property page URL, entity URI, or wd: form (e.g., "P356" or "https://www.wikidata.org/wiki/Property:P356" for DOI). Properties must have data type external-id. Check an unfamiliar property's data type with wikidata_get_entity.`,
       ),
     value: z
       .string()
       .min(1)
       .describe(
-        'The external identifier value to look up (e.g., "10.1038/nature01234" for a DOI, "32283226" for a PubMed ID, "0000-0002-1825-0097" for an ORCID, "A5035517966" for an OpenAlex ID, "tt0111161" for an IMDb ID). Accepts resolver or page URLs for DOI, PubMed, ORCID, OpenAlex, IMDb, and ROR, and abs URLs for arXiv. Also accepts PMC-prefixed PMCIDs, four space-separated ISNI groups, and arXiv: labels.',
+        'The external identifier value to look up (e.g., "10.1038/nature01234" for a DOI, "32283226" for a PubMed ID, "0000-0002-1825-0097" for an ORCID, "A5035517966" for an OpenAlex ID, "tt0111161" for an IMDb ID). Accepts resolver or page URLs for DOI, PubMed, ORCID, OpenAlex, IMDb, and ROR, and abs URLs for arXiv. Also accepts PMC-prefixed PMCIDs, four space-separated ISNI groups, arXiv: labels, and ISBN-13 (P212) or ISBN-10 (P957) with or without hyphens or an ISBN label.',
       ),
     language: languageCode()
       .default(DEFAULT_LANGUAGE)
       .describe(
-        'Wikidata language code for the label and description in the response (e.g., "en", "de"). Case-insensitive; "_" is read as "-"; blank means "en". An entity with no label in this language returns its multilingual ("mul") label.',
+        'Wikidata language code for the label and description in the response (e.g., "en", "de"). Case-insensitive; "_" is read as "-"; blank means "en". For a recognized code without an exact label, the multilingual ("mul") label is used if available.',
       ),
   }),
 
@@ -291,7 +316,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
     value: z
       .string()
       .describe(
-        'The normalized value that was searched (may differ from input due to canonicalization). An identifier stored in more than one form — an OpenAlex ID with its entity letter in either case, an IMDb ceremony with or without its number — is also looked up in its other form, which matches only when no entity holds this one.',
+        'The first value searched (may differ from input due to canonicalization). Alternate forms for OpenAlex IDs, numbered IMDb ceremonies, and ISBNs match only when no entity holds an earlier form.',
       ),
     unavailableGraphs: z
       .array(
@@ -319,6 +344,12 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
       .describe(
         `Present when more than one Wikidata entity claims this external ID at the same rank tier (data integrity issue), listing at most ${MULTIPLE_MATCH_CAP}; the notice says when more claim it. match is null when this field is present. Inspect the list and select the correct QID manually.`,
       ),
+    unrecognizedLanguages: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Requested term-language code Wikidata rejected before applying the multilingual fallback.',
+      ),
   }),
 
   /**
@@ -330,7 +361,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
       .string()
       .optional()
       .describe(
-        `Present when a graph did not answer (unavailableGraphs names it), or when more than ${MULTIPLE_MATCH_CAP} entities claim the identifier, so multipleMatches lists only ${MULTIPLE_MATCH_CAP} of them — saying what the result leaves out and how to get it.`,
+        `Explains which graphs did not answer, whether more than ${MULTIPLE_MATCH_CAP} entities matched, or whether the requested term-language code was rejected or unchecked.`,
       ),
   },
   enrichmentTrailer: {
@@ -345,8 +376,9 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
     {
       reason: 'invalid_property',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Property ID is not in P+digits format.',
-      recovery: 'Supply a valid P-ID (P followed by digits, e.g. P356 for DOI).',
+      when: 'Property input does not identify a P-ID in any supported form.',
+      recovery:
+        'Supply a P-ID such as P356, bare or as a Wikidata property page URL, entity URI, or wd: form.',
     },
     {
       reason: 'not_external_id_property',
@@ -358,10 +390,8 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
   ],
 
   async handler(input, ctx) {
-    // This check is bespoke rather than the service's normalizeId/isPId pair, so it carries
-    // its own trim — the format test below is strict about surrounding whitespace.
-    const prop = input.property.trim().toUpperCase();
-    if (!/^P\d+$/.test(prop)) {
+    const prop = normalizeId(input.property);
+    if (!isPId(prop)) {
       throw ctx.fail(
         'invalid_property',
         `"${input.property}" is not a valid property ID. Expected P followed by digits.`,
@@ -475,6 +505,7 @@ LIMIT ${MULTIPLE_MATCH_CAP + 1}`;
     }
 
     const claimants = selectClaimants(rows);
+    const shownClaimants = claimants.slice(0, MULTIPLE_MATCH_CAP);
     const notices: string[] = [];
     if (unavailableGraphs.length > 0) {
       notices.push(
@@ -486,12 +517,29 @@ LIMIT ${MULTIPLE_MATCH_CAP + 1}`;
         `More than ${MULTIPLE_MATCH_CAP} entities claim this external identifier; multipleMatches lists ${MULTIPLE_MATCH_CAP} of them. List every claimant with wikidata_sparql_query.`,
       );
     }
+    const unrecognized = shownClaimants.some(
+      (row) => row.label === undefined && row.multilingualLabel !== undefined,
+    )
+      ? await restSvc.unrecognizedTermLanguages([input.language], ctx.signal)
+      : [];
+    if (!unrecognized) {
+      notices.push(
+        `Wikidata's term-language list was unavailable. This code went unchecked: ${input.language}.`,
+      );
+    } else if (unrecognized.length > 0) {
+      notices.push(
+        `Wikidata did not recognize this term-language code: ${input.language}. Use a code such as en or ja.`,
+      );
+    }
+    const labelFor = (row: LookupRow) =>
+      row.label ?? (unrecognized?.length ? '' : (row.multilingualLabel ?? ''));
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     const searched = {
       property: prop,
       value: normalizedValue,
       ...(unavailableGraphs.length > 0 ? { unavailableGraphs } : {}),
+      ...(unrecognized?.length ? { unrecognizedLanguages: unrecognized } : {}),
     };
 
     if (claimants.length === 0) {
@@ -504,9 +552,11 @@ LIMIT ${MULTIPLE_MATCH_CAP + 1}`;
       return {
         match: null,
         ...searched,
-        multipleMatches: claimants
-          .slice(0, MULTIPLE_MATCH_CAP)
-          .map((m) => ({ id: m.id, label: m.label, rank: m.rank })),
+        multipleMatches: shownClaimants.map((m) => ({
+          id: m.id,
+          label: labelFor(m),
+          rank: m.rank,
+        })),
       };
     }
 
@@ -514,7 +564,7 @@ LIMIT ${MULTIPLE_MATCH_CAP + 1}`;
     return {
       match: {
         id: m.id,
-        label: m.label,
+        label: labelFor(m),
         description: m.description,
         url: `https://www.wikidata.org/wiki/${m.id}`,
         rank: m.rank,
@@ -529,6 +579,9 @@ LIMIT ${MULTIPLE_MATCH_CAP + 1}`;
     ];
     if (result.unavailableGraphs?.length) {
       lines.push(`**Unavailable graphs:** ${result.unavailableGraphs.join(', ')}`);
+    }
+    if (result.unrecognizedLanguages) {
+      lines.push(`**Unrecognized languages:** ${result.unrecognizedLanguages.join(', ')}`);
     }
 
     if (result.match !== null) {

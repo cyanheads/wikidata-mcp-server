@@ -92,9 +92,15 @@ type StatementsOutput = Parameters<NonNullable<typeof wikidataGetStatements.form
  * (rank, totals, the page count) it does not exercise.
  */
 const formatFixture = (
-  output: Omit<StatementsOutput, 'rank' | 'propertyTotals' | 'returnedCount'>,
+  output: Omit<StatementsOutput, 'rank' | 'identifiers' | 'propertyTotals' | 'returnedCount'>,
 ) =>
-  wikidataGetStatements.format!({ rank: 'all', propertyTotals: {}, returnedCount: 0, ...output });
+  wikidataGetStatements.format!({
+    rank: 'all',
+    identifiers: 'include',
+    propertyTotals: {},
+    returnedCount: 0,
+    ...output,
+  });
 
 /** Normalizes each property to a statement of `valueBytes` — the size lever for overflow tests. */
 const bulkyNormalize = (valueBytes: number) => (propertyId: string) => [
@@ -1728,6 +1734,115 @@ describe('wikidataGetStatements', () => {
     });
 
     /** Characterization: pinned against the pre-pipeline code, and must hold under the defaults. */
+    it('keeps identifier properties alongside other properties with the default selection', async () => {
+      serve({
+        P31: [stmt('P31', 0, 'normal', 'wikibase-item', { id: 'Q5' })],
+        P214: [stmt('P214', 0, 'normal', 'external-id', '113230702')],
+      });
+      const result = await callTool({ properties: ['P31', 'P214', 'P999'], resolve_labels: false });
+      expect(structured(result).identifiers).toBe('include');
+      expect(textOf(result)).toContain('**Identifiers:** include');
+      expect(structured(result).propertyTotals).toEqual({ P31: 1, P214: 1, P999: 0 });
+      expect(textOf(result)).toContain('113230702');
+      expect(textOf(result)).toContain('Q64 has no statements for P999.');
+    });
+
+    it('selects properties by their main datatype before rank, paging, and label lookup', async () => {
+      const item = stmt('P31', 0, 'normal', 'wikibase-item', { id: 'Q5' });
+      const external = (n: number, rank: 'normal' | 'preferred' | 'deprecated') =>
+        stmt('P214', n, rank, 'external-id', `viaf-${n}`);
+      serve({
+        P31: [
+          {
+            ...item,
+            qualifiers: [
+              {
+                property: { id: 'P214', data_type: 'external-id' },
+                value: { type: 'value', content: 'nested' },
+              },
+            ],
+          },
+        ],
+        P214: [external(0, 'normal'), external(1, 'preferred'), external(2, 'preferred')],
+        P496: [stmt('P496', 0, 'deprecated', 'external-id', 'deprecated-id')],
+        P123: [{ ...stmt('P123', 0, 'normal'), property: { id: 'P123' } }],
+      });
+      const properties = ['P31', 'P214', 'P496', 'P123', 'P999'];
+      const selected = await callTool({ identifiers: 'only', rank: 'best', properties, limit: 1 });
+      expect(structured(selected)).toMatchObject({
+        identifiers: 'only',
+        propertyTotals: { P214: 2, P496: 0, P999: 0 },
+        statementCount: 2,
+        nextOffset: 1,
+      });
+      expect(structured(selected).propertyTotals).toEqual({ P214: 2, P496: 0, P999: 0 });
+      expect(ids(selected, 'P214')).toEqual(['Q64$P214-1']);
+      expect(mockFetchLabels).toHaveBeenCalledExactlyOnceWith(['P214'], ['en'], expect.anything());
+      expect(structured(selected).notice).toContain('P31 (wikibase-item)');
+      expect(structured(selected).notice).toContain('P123 (datatype unknown)');
+      expect(structured(selected).notice).toContain('Q64 has no statements for P999.');
+      expect(structured(selected).notice).toContain('P496 holds only deprecated statements');
+      expect(textOf(selected)).toContain('**Identifiers:** only');
+      expect(textOf(selected)).toContain('viaf-1');
+      expect(textOf(selected)).toContain('P123 (datatype unknown)');
+      const next = await callTool({
+        identifiers: 'only',
+        rank: 'best',
+        properties,
+        limit: 1,
+        offset: 1,
+      });
+      expect(ids(next, 'P214')).toEqual(['Q64$P214-2']);
+      expect(textOf(next)).toContain('viaf-2');
+      const past = await callTool({
+        identifiers: 'only',
+        rank: 'best',
+        properties,
+        limit: 600,
+        offset: 2,
+      });
+      expect(structured(past)).toMatchObject({
+        identifiers: 'only',
+        statements: {},
+        returnedCount: 0,
+      });
+      expect(textOf(past)).toContain('offset 2 is past the end');
+      expect(textOf(past)).toContain('limit 600 was served as 500');
+      expect(mockFetchLabels).toHaveBeenCalledTimes(2);
+
+      const facts = await callTool({ identifiers: 'exclude', properties, resolve_labels: false });
+      expect(structured(facts).propertyTotals).toEqual({ P31: 1, P123: 1, P999: 0 });
+      expect(structured(facts).notice).toContain('P214 (external-id)');
+      expect(textOf(facts)).toContain('nested');
+      expect(textOf(facts)).toContain('**Identifiers:** exclude');
+      expect(textOf(facts)).not.toContain('viaf-1');
+    });
+
+    it('describes identifier omission without promising claims that best rank removes', async () => {
+      serve({ P214: [stmt('P214', 0, 'deprecated', 'external-id', 'deprecated-id')] });
+      const args = { properties: ['P214'], rank: 'best', resolve_labels: false };
+      const excluded = await callTool({ ...args, identifiers: 'exclude' });
+      const included = await callTool({ ...args, identifiers: 'include' });
+
+      expect(structured(excluded).propertyTotals).toEqual({});
+      expect(structured(included).propertyTotals).toEqual({ P214: 0 });
+      expect(ids(included, 'P214')).toEqual([]);
+      expect(structured(excluded).notice).toContain('P214 (external-id)');
+      expect(structured(excluded).notice).toContain('identifiers: "include"');
+      expect(structured(excluded).notice).not.toContain('to read them');
+    });
+
+    it('rejects an unknown identifier selection before fetching statements', async () => {
+      const result = await callTool({ identifiers: 'external-id' });
+      expect(result.isError).toBe(true);
+      expect(structured(result)).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(textOf(result)).toContain('identifiers');
+      expect(textOf(result)).toContain('exclude');
+      expect(mockFetchStatements).not.toHaveBeenCalled();
+    });
+
     it('returns every statement of each property, deprecated included, in upstream order, by default', async () => {
       const ranks = ['deprecated', 'preferred', 'normal', 'normal', 'deprecated'] as const;
       serve({
@@ -2202,23 +2317,36 @@ describe('wikidataGetStatements', () => {
           expect(structured(result).propertyTotals).toMatchObject({ P1: 10, P8: 10 });
         });
 
-        it('names limit, offset, and rank in the re-call, and walking it verbatim returns the full window', async () => {
-          serve(wide);
+        it('preserves identifier selection in outline and recall across a ranked window', async () => {
+          serve({
+            ...wide,
+            P214: Array.from({ length: 10 }, (_, n) =>
+              stmt('P214', n, 'preferred', 'external-id', 'v'.repeat(30_000)),
+            ),
+          });
 
-          const outline = await callTool(window);
+          const outline = await callTool({ ...window, identifiers: 'exclude' });
           const notice = structured(outline).retrieval_notice ?? '';
+          expect(structured(outline)).toMatchObject({ kind: 'outline', identifiers: 'exclude' });
+          expect(structured(outline).propertyTotals).not.toHaveProperty('P214');
+          expect(mockFetchLabels).not.toHaveBeenCalled();
+          expect(textOf(outline)).toContain('**Identifiers:** exclude');
+          expect(textOf(outline)).toContain('identifiers: "exclude"');
+          expect(textOf(outline)).not.toContain('P214');
           const recipe = {
             limit: Number(notice.match(/limit: (\d+)/)?.[1]),
             offset: Number(notice.match(/offset: (\d+)/)?.[1]),
             rank: notice.match(/rank: "(\w+)"/)?.[1],
+            identifiers: notice.match(/identifiers: "(\w+)"/)?.[1],
             properties: JSON.parse(notice.match(/properties:(\[[^\]]*"[^\]]*\])/)?.[1] ?? '[]'),
           };
-          expect(recipe).toMatchObject(window);
+          expect(recipe).toMatchObject({ ...window, identifiers: 'exclude' });
           expect(recipe.properties.length).toBeGreaterThan(1);
 
           const recall = await callTool({ ...recipe, resolve_labels: false });
 
           expect(structured(recall).kind).toBe('full');
+          expect(structured(recall).identifiers).toBe('exclude');
           expect(Object.keys(structured(recall).statements ?? {}).sort()).toEqual(
             [...recipe.properties].sort(),
           );
@@ -2265,7 +2393,7 @@ describe('wikidataGetStatements', () => {
           const result = await callTool({ limit: 1, offset: 1, rank: 'best' });
           const notice = structured(result).retrieval_notice ?? '';
           const recall =
-            'Every property here is larger than the budget on its own; re-call wikidata_get_statements with the same id, limit: 1, offset: 1, and rank: "best", plus properties:[...] naming one P-ID per call.';
+            'Every property here is larger than the budget on its own; re-call wikidata_get_statements with the same id, limit: 1, offset: 1, rank: "best", and identifiers: "include", plus properties:[...] naming one P-ID per call.';
 
           expect(structured(result).kind).toBe('outline');
           expect((structured(result).sections ?? []).map((s) => s.name).sort()).toEqual([

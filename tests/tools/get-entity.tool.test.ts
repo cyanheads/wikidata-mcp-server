@@ -18,7 +18,10 @@ const mockFetchEntity = vi.fn();
  */
 vi.mock('@/services/wikidata/wikidata-rest-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/wikidata/wikidata-rest-service.js')>()),
-  getWikidataRestService: () => ({ fetchEntity: mockFetchEntity }),
+  getWikidataRestService: () => ({
+    fetchEntity: mockFetchEntity,
+    unrecognizedTermLanguages: async () => [],
+  }),
 }));
 
 /** Mirrors what fetchWithTimeout rejects with on a non-2xx: an McpError carrying data.status. */
@@ -73,6 +76,23 @@ describe('wikidataGetEntity', () => {
     expect(result.type).toBe('item');
     expect((result.labels as Record<string, string>).en).toBe('Barack Obama');
     expect(result.fieldsReturned).toContain('labels');
+  });
+
+  it.each([
+    { entity: mockEntity, kind: 'full' },
+    { entity: { ...mockEntity, labels: { en: 'x'.repeat(30_000) } }, kind: 'outline' },
+  ])('treats empty fields like omission for a $kind result', async ({ entity, kind }) => {
+    mockFetchEntity.mockResolvedValue(entity);
+    const omitted = await runToolContract(wikidataGetEntity, { id: 'Q76' });
+    const empty = await runToolContract(wikidataGetEntity, { id: 'Q76', fields: [] });
+
+    expect(empty.structuredContent).toMatchObject({
+      kind,
+      fieldsReturned: ['labels', 'descriptions', 'aliases', 'statements', 'sitelinks'],
+    });
+    expect(empty.structuredContent).toEqual(omitted.structuredContent);
+    expect(empty.content).toEqual(omitted.content);
+    expect(mockFetchEntity).toHaveBeenLastCalledWith('Q76', expect.anything(), undefined);
   });
 
   it('keeps the raw globe URI on the entity statement', async () => {
