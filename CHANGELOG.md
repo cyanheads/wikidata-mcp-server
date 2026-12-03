@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-03
+
+Filter Wikidata statements by property type, resolve ISBN variants, and use Wikidata page URLs as tool inputs.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-11-21
 
 Preserve Wikidata statement context and resolve merged IDs.
