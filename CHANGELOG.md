@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.3](changelog/0.4.x/0.4.3.md) — 2026-12-13
+
+External ID lookups recognize more resolver URLs, and batch labels show where merged Wikidata IDs redirect.
+
 ## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-03
 
 Filter Wikidata statements by property type, resolve ISBN variants, and use Wikidata page URLs as tool inputs.
