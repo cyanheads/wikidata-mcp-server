@@ -11,6 +11,12 @@ import { wikidataEntityResource } from '@/mcp-server/resources/definitions/entit
 
 const mockFetchEntity = vi.fn();
 
+const resourceContext = (id: string) =>
+  createMockContext({
+    uri: new URL(`wikidata://entity/${id}`),
+    errors: wikidataEntityResource.errors,
+  });
+
 /**
  * Stub only the service accessor — the module's pure helpers (isEntityNotFoundError,
  * resolveLangValue, isQId, normalizeId) stay real so this exercises the production
@@ -66,9 +72,8 @@ describe('wikidataEntityResource', () => {
 
   it('#60 identifies the canonical entity when the resource ID redirects', async () => {
     mockFetchEntity.mockResolvedValue({ id: 'Q296', type: 'item', labels: { en: 'Claude Monet' } });
-    const uri = new URL('wikidata://entity/Q20793034');
     const result = String(
-      await wikidataEntityResource.handler({ id: 'Q20793034' }, createMockContext({ uri })),
+      await wikidataEntityResource.handler({ id: 'Q20793034' }, resourceContext('Q20793034')),
     );
 
     expect(result).toContain('# Claude Monet (Q296)');
@@ -85,10 +90,7 @@ describe('wikidataEntityResource', () => {
       descriptions: { en: text },
       sitelinks: { enwiki: { title: text, url: 'https://example.org/a_(b)' } },
     });
-    const markdown = await wikidataEntityResource.handler(
-      { id: 'Q1' },
-      createMockContext({ uri: new URL('wikidata://entity/Q1') }),
-    );
+    const markdown = await wikidataEntityResource.handler({ id: 'Q1' }, resourceContext('Q1'));
     const tokens = new MarkdownIt('commonmark')
       .parse(String(markdown), {})
       .flatMap((token) => token.children ?? []);
@@ -109,7 +111,7 @@ describe('wikidataEntityResource', () => {
   it('returns compact markdown for a valid Q-ID', async () => {
     mockFetchEntity.mockResolvedValue(mockItemEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = await wikidataEntityResource.handler({ id: 'Q76' }, ctx);
 
     expect(typeof result).toBe('string');
@@ -124,7 +126,7 @@ describe('wikidataEntityResource', () => {
   it('includes enwiki Wikipedia link when present', async () => {
     mockFetchEntity.mockResolvedValue(mockItemEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('Wikipedia');
@@ -134,7 +136,7 @@ describe('wikidataEntityResource', () => {
   it('includes image (P18) when present', async () => {
     mockFetchEntity.mockResolvedValue(mockItemEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('Image');
@@ -144,7 +146,7 @@ describe('wikidataEntityResource', () => {
   it('includes instance-of (P31) values', async () => {
     mockFetchEntity.mockResolvedValue(mockItemEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('Instance of');
@@ -154,7 +156,7 @@ describe('wikidataEntityResource', () => {
   it('includes label count when entity has multiple labels', async () => {
     mockFetchEntity.mockResolvedValue(mockItemEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('Labels available');
@@ -163,7 +165,7 @@ describe('wikidataEntityResource', () => {
   it('includes statement count when entity has statements', async () => {
     mockFetchEntity.mockResolvedValue(mockItemEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('Statements');
@@ -173,7 +175,7 @@ describe('wikidataEntityResource', () => {
   it('returns compact markdown for a valid P-ID (property entity)', async () => {
     mockFetchEntity.mockResolvedValue(mockPropertyEntity);
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/P31') });
+    const ctx = resourceContext('P31');
     const result = (await wikidataEntityResource.handler({ id: 'P31' }, ctx)) as string;
 
     expect(result).toContain('P31');
@@ -184,9 +186,13 @@ describe('wikidataEntityResource', () => {
   });
 
   it('throws ValidationError for a malformed ID', async () => {
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/notanid') });
+    const ctx = resourceContext('notanid');
+    expect(ctx.recoveryFor('invalid_id')).toEqual({
+      recovery: { hint: 'Supply a Q-ID or P-ID such as Q42 or P31.' },
+    });
     await expect(wikidataEntityResource.handler({ id: 'notanid' }, ctx)).rejects.toMatchObject({
-      code: expect.any(Number),
+      code: JsonRpcErrorCode.ValidationError,
+      data: { id: 'notanid', reason: 'invalid_id' },
     });
     expect(mockFetchEntity).not.toHaveBeenCalled();
   });
@@ -194,10 +200,14 @@ describe('wikidataEntityResource', () => {
   it('throws NotFound for an unassigned ID (404)', async () => {
     mockFetchEntity.mockRejectedValue(httpError(404));
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q99999999') });
+    const ctx = resourceContext('Q99999999');
+    expect(ctx.recoveryFor('entity_not_found')).toEqual({
+      recovery: { hint: 'Verify the ID with wikidata_search_entities or wikidata_get_labels.' },
+    });
     await expect(wikidataEntityResource.handler({ id: 'Q99999999' }, ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.NotFound,
       message: expect.stringContaining('Q99999999'),
+      data: { id: 'Q99999999', reason: 'entity_not_found' },
     });
   });
 
@@ -205,19 +215,20 @@ describe('wikidataEntityResource', () => {
   it('throws NotFound for an out-of-range ID (400)', async () => {
     mockFetchEntity.mockRejectedValue(httpError(400));
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q999999999999') });
+    const ctx = resourceContext('Q999999999999');
     await expect(
       wikidataEntityResource.handler({ id: 'Q999999999999' }, ctx),
     ).rejects.toMatchObject({
       code: JsonRpcErrorCode.NotFound,
       message: expect.stringContaining('Q999999999999'),
+      data: { id: 'Q999999999999', reason: 'entity_not_found' },
     });
   });
 
   it('does not expose the internal REST URL or upstream body on a not-found', async () => {
     mockFetchEntity.mockRejectedValue(httpError(400));
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q999999999999') });
+    const ctx = resourceContext('Q999999999999');
     const err = await Promise.resolve(
       wikidataEntityResource.handler({ id: 'Q999999999999' }, ctx),
     ).catch((error: unknown) => error);
@@ -227,12 +238,13 @@ describe('wikidataEntityResource', () => {
     expect(message).toBe('No Wikidata entity found for ID "Q999999999999".');
     expect(message).not.toContain('rest.php');
     expect(message).not.toContain('invalid-path-parameter');
+    expect(err).toHaveProperty('data', { id: 'Q999999999999', reason: 'entity_not_found' });
   });
 
   it('re-throws service errors that are not a not-found', async () => {
     mockFetchEntity.mockRejectedValue(new Error('Network failure'));
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     await expect(wikidataEntityResource.handler({ id: 'Q76' }, ctx)).rejects.toThrow(
       'Network failure',
     );
@@ -241,7 +253,7 @@ describe('wikidataEntityResource', () => {
   it('handles sparse entity with no optional fields', async () => {
     mockFetchEntity.mockResolvedValue({ id: 'Q1', type: 'item' });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q1') });
+    const ctx = resourceContext('Q1');
     const result = (await wikidataEntityResource.handler({ id: 'Q1' }, ctx)) as string;
 
     expect(result).toContain('Q1');
@@ -259,7 +271,7 @@ describe('wikidataEntityResource', () => {
       sitelinks: { enwiki: { title: 'Some Article' } },
     });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q999') });
+    const ctx = resourceContext('Q999');
     const result = (await wikidataEntityResource.handler({ id: 'Q999' }, ctx)) as string;
 
     expect(result).toContain('Wikipedia');
@@ -269,14 +281,14 @@ describe('wikidataEntityResource', () => {
   it('normalizes lowercase ID to uppercase before calling the service', async () => {
     mockFetchEntity.mockResolvedValue({ id: 'Q76', type: 'item' });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/q76') });
+    const ctx = resourceContext('q76');
     await wikidataEntityResource.handler({ id: 'q76' }, ctx);
 
     expect(mockFetchEntity).toHaveBeenCalledWith('Q76', expect.anything());
   });
 
   it('security: injection attempt in ID is rejected as invalid', async () => {
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     await expect(
       wikidataEntityResource.handler({ id: '"; DROP TABLE entities; --' }, ctx),
     ).rejects.toMatchObject({ code: expect.any(Number) });
@@ -292,7 +304,7 @@ describe('wikidataEntityResource', () => {
       descriptions: { en: 'A test entity' },
     });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q1') });
+    const ctx = resourceContext('Q1');
     const result = (await wikidataEntityResource.handler({ id: 'Q1' }, ctx)) as string;
 
     expect(result).not.toContain('supersecret_api_key_12345');
@@ -308,7 +320,7 @@ describe('wikidataEntityResource', () => {
       },
     });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     // No crash — image section omitted when content is not a string
@@ -325,7 +337,7 @@ describe('wikidataEntityResource', () => {
       },
     });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('Instance of');
@@ -344,7 +356,7 @@ describe('wikidataEntityResource', () => {
       descriptions: { mul: 'US president' },
     });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q76') });
+    const ctx = resourceContext('Q76');
     const result = (await wikidataEntityResource.handler({ id: 'Q76' }, ctx)) as string;
 
     expect(result).toContain('# Barack Obama (Q76)');
@@ -358,7 +370,7 @@ describe('wikidataEntityResource', () => {
       labels: { en: 'Douglas Adams', mul: 'D. Adams' },
     });
 
-    const ctx = createMockContext({ uri: new URL('wikidata://entity/Q42') });
+    const ctx = resourceContext('Q42');
     const result = (await wikidataEntityResource.handler({ id: 'Q42' }, ctx)) as string;
 
     expect(result).toContain('# Douglas Adams (Q42)');

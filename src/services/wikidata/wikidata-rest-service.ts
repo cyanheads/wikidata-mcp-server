@@ -27,6 +27,8 @@ const REST_BASE = 'https://www.wikidata.org/w/rest.php/wikibase/v1';
 const MW_API_BASE = 'https://www.wikidata.org/w/api.php';
 const TERM_LANGUAGES_URL = `${MW_API_BASE}?action=query&meta=wbcontentlanguages&wbclcontext=term&format=json&formatversion=2`;
 const TERM_LANGUAGES_TTL_MS = 24 * 60 * 60 * 1000;
+// Leave time to render the primary result before an MCP client's default 60 s timeout.
+const TERM_CHECK_DEADLINE_MS = 55_000;
 const TERM_LANGUAGES_RESPONSE = z.object({
   query: z.object({ wbcontentlanguages: z.record(z.string(), z.object({ code: z.string() })) }),
 });
@@ -222,19 +224,24 @@ export class WikidataRestService {
   }
 
   /**
-   * Checks term codes in input order. Returns undefined when the upstream catalog is unavailable.
-   * A shared refresh is cancelled only after its last caller leaves.
+   * Returns rejected codes in input order, undefined for an unavailable catalog, or 'expired'
+   * when this caller ran out of time before it could check.
+   * Each waiter has until 55 s from its handler's performance.now() start. An expired caller
+   * can still use cached codes. A shared refresh stops only when its last caller leaves.
    */
   async unrecognizedTermLanguages(
     languages: readonly string[],
     signal: AbortSignal,
-  ): Promise<string[] | undefined> {
+    startedAtMs = performance.now(),
+  ): Promise<string[] | 'expired' | undefined> {
     signal.throwIfAborted();
     const cached = this.termLanguages;
     if (cached && Date.now() < cached.expiresAt) {
       return languages.filter((language) => !cached.codes.has(language));
     }
 
+    const remainingMs = TERM_CHECK_DEADLINE_MS - (performance.now() - startedAtMs);
+    if (remainingMs <= 0) return 'expired';
     if (!this.termLanguagesRefresh) {
       const controller = new AbortController();
       this.termLanguagesRefresh = {
@@ -249,13 +256,16 @@ export class WikidataRestService {
     }
     const refresh = this.termLanguagesRefresh;
     refresh.waiters++;
-    const cancelled = Promise.withResolvers<never>();
-    const abortListener = addAbortListener(signal, () => cancelled.reject(signal.reason));
+    const stopped = Promise.withResolvers<'expired'>();
+    const timer = setTimeout(() => stopped.resolve('expired'), remainingMs);
+    const abortListener = addAbortListener(signal, () => stopped.reject(signal.reason));
     try {
-      const codes = await Promise.race([refresh.result, cancelled.promise]);
+      const codes = await Promise.race([refresh.result, stopped.promise]);
       signal.throwIfAborted();
+      if (codes === 'expired') return codes;
       return codes && languages.filter((language) => !codes.has(language));
     } finally {
+      clearTimeout(timer);
       abortListener[Symbol.dispose]();
       refresh.waiters--;
       if (refresh.waiters === 0 && this.termLanguagesRefresh === refresh) {
@@ -541,19 +551,21 @@ export class WikidataRestService {
    * Batch-resolve labels and descriptions using the MediaWiki wbgetentities API (the REST API
    * has no batch label endpoint), {@link LABEL_BATCH_SIZE} IDs per request.
    *
-   * IDs absent from the entity map did not resolve. Entities and rejected languages come back in
-   * input order.
+   * Entities and redirects are keyed by requested ID, in input order. IDs absent from the
+   * entity map did not resolve.
    */
   async fetchLabels(ids: string[], languages: string[], ctx: Context) {
+    const normalizedIds = ids.map(normalizeId);
     const batches: string[][] = [];
-    for (let i = 0; i < ids.length; i += LABEL_BATCH_SIZE) {
-      batches.push(ids.slice(i, i + LABEL_BATCH_SIZE));
+    for (let i = 0; i < normalizedIds.length; i += LABEL_BATCH_SIZE) {
+      batches.push(normalizedIds.slice(i, i + LABEL_BATCH_SIZE));
     }
 
     const results: Record<
       string,
       { labels: Record<string, string>; descriptions: Record<string, string> }
-    > = {};
+    > = Object.create(null);
+    const targets = new Map<string, string>();
     const requested = new Set(languages);
     const unrecognized = new Set<string>();
 
@@ -567,8 +579,7 @@ export class WikidataRestService {
       return selected;
     };
 
-    const resolveBatch = async (batch: string[], signal: AbortSignal) => {
-      let remaining = batch.map(normalizeId);
+    const resolveBatch = async (remaining: string[], signal: AbortSignal) => {
       ctx.log.debug('Fetching labels batch', { count: remaining.length, languages });
 
       /**
@@ -608,8 +619,19 @@ export class WikidataRestService {
           );
         }
 
-        for (const [id, entity] of Object.entries(data.entities ?? {})) {
-          if (entity.missing === '') continue;
+        for (const id of remaining) {
+          const entity = data.entities?.[id];
+          if (!entity || entity.missing === '') continue;
+          const redirect = entity.redirects;
+          if (
+            redirect?.from === id &&
+            redirect.to === entity.id &&
+            redirect.to !== id &&
+            typeof redirect.to === 'string' &&
+            (isQId(redirect.to) || isPId(redirect.to))
+          ) {
+            targets.set(id, redirect.to);
+          }
           results[id] = {
             labels: selectTerms(entity.labels),
             descriptions: selectTerms(entity.descriptions),
@@ -674,15 +696,18 @@ export class WikidataRestService {
       clearTimeout(timer);
     }
 
-    // Batches settle in network order. Return the asked-for IDs in input order, then any entry the
-    // API keyed under another ID, such as a redirect's target, in arrival order.
-    const ordered: typeof results = {};
-    for (const id of ids.map(normalizeId)) {
+    // Batches settle in network order. A target gets its own row only if requested.
+    const ordered: typeof results = Object.create(null);
+    const redirects: Record<string, string> = Object.create(null);
+    for (const id of normalizedIds) {
       const entry = results[id];
       if (entry) ordered[id] = entry;
+      const target = targets.get(id);
+      if (target) redirects[id] = target;
     }
     return {
-      entities: Object.assign(ordered, results),
+      entities: ordered,
+      ...(targets.size > 0 ? { redirects } : {}),
       unrecognizedLanguages: [...requested].filter((language) => unrecognized.has(language)),
     };
   }

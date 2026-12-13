@@ -59,7 +59,15 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
             ),
         }),
       )
-      .describe('Map of entity ID to labels and descriptions. IDs that were not found are absent.'),
+      .describe(
+        'Labels and descriptions keyed by normalized requested ID, including redirect sources. Missing IDs are absent.',
+      ),
+    redirects: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe(
+        'Map of normalized requested IDs to their Wikidata redirect targets. Absent when no ID redirected.',
+      ),
     found: z.number().describe('Count of IDs that returned data.'),
     notFound: z
       .array(z.string())
@@ -136,11 +144,8 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
       invalid: invalid.size,
       languages: input.languages,
     });
-    const { entities, unrecognizedLanguages } = await getWikidataRestService().fetchLabels(
-      resolving,
-      input.languages,
-      ctx,
-    );
+    const { entities, redirects, unrecognizedLanguages } =
+      await getWikidataRestService().fetchLabels(resolving, input.languages, ctx);
 
     const notices: string[] = [];
     if (deferredIds.length > 0) {
@@ -157,6 +162,7 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
 
     return {
       entities,
+      ...(redirects ? { redirects } : {}),
       found: Object.keys(entities).length,
       notFound: resolving.filter((id) => !entities[id]),
       ...(invalid.size > 0 ? { invalid: [...invalid] } : {}),
@@ -171,6 +177,10 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
       `**Languages:** ${result.languages.join(', ')} | **Found:** ${result.found}`,
     ];
 
+    if (result.redirects) {
+      const mappings = Object.entries(result.redirects).map(([from, to]) => `${from} → ${to}`);
+      lines.push(`**Redirects:** ${mappings.join(', ')}`);
+    }
     if (result.notFound.length > 0) {
       lines.push(`**Not found:** ${result.notFound.join(', ')}`);
     }

@@ -33,20 +33,22 @@ const RESOLVER_PREFIXES: Record<string, RegExp> = {
   P356: /^(?:(?:https?:\/\/)?(?:dx\.|www\.)?doi\.org\/|doi:)/i,
   P698: /^(?:(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|www\.ncbi\.nlm\.nih\.gov\/pubmed)\/|pmid[:\s]*)/i,
   P496: /^(?:(?:https?:\/\/)?(?:www\.)?orcid\.org\/|orcid:)/i,
-  /** An OpenAlex page or API URL, with the entity path an API URL carries (`authors/`, `works/`, …). */
-  P10283: /^(?:https?:\/\/)?(?:api\.)?openalex\.org\/(?:[a-z]+\/)?/i,
+  /** Only strip a collection path when it agrees with the ID, including legacy venue IDs. */
+  P10283:
+    /^(?:https?:\/\/)?(?:(?:api|explore)\.)?openalex\.org\/(?:(?:authors|people)\/(?=a)|awards\/(?=g)|concepts\/(?=c)|institutions\/(?=i)|(?:venues|sources|journals)\/(?=[vs])|works\/(?=w)|publishers\/(?=p)|funders\/(?=f)|topics\/(?=t))?/i,
   /** IMDb's page path for each kind of ID; whatever follows the ID in a URL is page path too. */
   P345: /^(?:https?:\/\/)?(?:www\.|m\.)?imdb\.com\/(?:title|name|company|event)\//i,
-  P932: /^pmc/i,
+  P932: /^(?:(?:https?:\/\/)?(?:pmc\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pmc|europepmc\.org)\/articles\/)?pmc/i,
   P6782: /^(?:https?:\/\/)?ror\.org\//i,
-  P818: /^(?:arxiv:|(?:https?:\/\/)?arxiv\.org\/abs\/)/i,
+  P213: /^(?:https?:\/\/)?(?:(?:www\.)?isni\.org|isni-url\.oclc\.nl)\/isni\//i,
+  P818: /^(?:arxiv:|(?:https?:\/\/)?arxiv\.org\/(?:abs|pdf)\/)/i,
 };
 
 /** Modern and legacy arXiv identifiers, including a version when given. */
-const ARXIV_ID = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v\d+)?$/;
+const ARXIV_ID = /^(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v[1-9]\d*)?$/;
 
-/** An ISNI displayed as four groups of four characters. */
-const GROUPED_ISNI = /^(?:\d{4} ){3}\d{3}[\dX]$/;
+/** Compact or four groups with a consistent separator. */
+const ISNI = /^\d{4}([ -]?)\d{4}\1\d{4}\1\d{3}[\dX]$/i;
 
 /**
  * An IMDb ID as P345 stores it, read case-insensitively: a two-letter prefix and digits, or one of
@@ -91,11 +93,10 @@ function imdbIdForms(path: string, fromUrl: boolean): string[] | undefined {
  * `a5041957172`), and each ID resolves only in the case it is stored in, so the value is tried as
  * given and then with its leading letter's case flipped.
  */
-function openAlexForms(value: string): string[] {
-  const letter = value[0];
-  if (letter === undefined || !/[a-z]/i.test(letter)) return [value];
-  const flipped = letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase();
-  return [value, `${flipped}${value.slice(1)}`];
+function openAlexForms(value: string, given: string): string[] {
+  if (!/^[a-z]\d+$/i.test(value)) return [given];
+  const upper = value.toUpperCase();
+  return [value, upper === value ? value.toLowerCase() : upper];
 }
 
 /** Same-scheme ISBN variants, with the trimmed input first to preserve existing exact matches. */
@@ -117,7 +118,7 @@ function isbnForms(given: string, scheme: '10' | '13'): string[] {
 /**
  * The forms of `value` to look up for `property`, in the order they are tried: the first is the
  * value searched, and a later one matters only when no claimant holds an earlier one. OpenAlex,
- * numbered IMDb ceremonies, and ISBNs can search more than one form.
+ * numbered IMDb ceremonies, versioned arXiv identifiers, and ISBNs can search more than one form.
  *
  * The value is trimmed, a known resolver prefix stripped, and the remainder trimmed again — the
  * first trim because the prefixes are `^`-anchored, the second for the space a label prefix like
@@ -127,8 +128,8 @@ function isbnForms(given: string, scheme: '10' | '13'): string[] {
  */
 export function normalizeExternalId(property: string, value: string): string[] {
   const given = value.trim();
-  const prefix = RESOLVER_PREFIXES[property];
-  const bare = prefix ? given.replace(prefix, '').trim() : given;
+  const prefix = RESOLVER_PREFIXES[property]?.exec(given)?.[0];
+  const bare = prefix ? given.slice(prefix.length).trim() : given;
   switch (property) {
     case 'P356':
       return [bare.toUpperCase()];
@@ -137,18 +138,28 @@ export function normalizeExternalId(property: string, value: string): string[] {
     case 'P496':
       return [normalizeOrcid(dropTrailingSlash(bare))];
     case 'P10283':
-      return openAlexForms(bare);
+      return openAlexForms(dropTrailingSlash(bare), given);
     case 'P345':
       // A value that holds no IMDb ID — a URL to another page included — is sent as given.
       return imdbIdForms(bare, bare !== given) ?? [given];
-    case 'P932':
-      return [bare !== given && /^[1-9]\d+$/.test(bare) ? bare : given];
-    case 'P6782':
-      return [bare !== given && /^[a-z0-9]{9}$/.test(bare) ? bare : given];
-    case 'P213':
-      return [GROUPED_ISNI.test(given) ? given.replaceAll(' ', '') : given];
-    case 'P818':
-      return [bare !== given && ARXIV_ID.test(bare) ? bare : given];
+    case 'P932': {
+      const id = dropTrailingSlash(bare);
+      return [/^[1-9]\d+$/.test(id) ? id : given];
+    }
+    case 'P6782': {
+      const id = dropTrailingSlash(bare);
+      return [/^[a-z0-9]{9}$/i.test(id) ? id.toLowerCase() : given];
+    }
+    case 'P213': {
+      const id = dropTrailingSlash(bare);
+      return [ISNI.test(id) ? id.replace(/[ -]/g, '').toUpperCase() : given];
+    }
+    case 'P818': {
+      const path = dropTrailingSlash(bare);
+      const id = prefix?.toLowerCase().endsWith('/pdf/') ? path.replace(/\.pdf$/i, '') : path;
+      const base = ARXIV_ID.exec(id)?.[1];
+      return base && base !== id ? [id, base] : [base ?? given];
+    }
     case 'P212':
       return isbnForms(given, '13');
     case 'P957':
@@ -266,7 +277,7 @@ const claimantLine = (entry: { id: string; label: string; rank: StatementRank })
 export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
   title: 'Resolve Wikidata External ID',
   description:
-    'Look up a Wikidata entity by an external identifier such as a DOI, PubMed ID, ORCID iD, OpenAlex ID, or IMDb ID. Returns match=<entity> on success, match=null when not found, and match=null with multipleMatches populated when a Wikidata data integrity issue causes more than one entity to claim the same external ID. The identifier matches through statements of every rank — entities holding it at best rank first, then at another non-deprecated rank, then deprecated — and each match reports the rank of the statement it was found through. The lookup searches both the main Wikidata graph and the scholarly-article graph, where scholarly articles and the DOIs and PubMed IDs on them live; when one does not answer, the result covers the other, with unavailableGraphs naming the one missed. Common cross-server join use cases: CrossRef DOI → Wikidata paper QID (P356), PubMed PMID → Wikidata paper QID (P698), ORCID → author QID (P496), OpenAlex ID → entity QID (P10283). The property must be one whose Wikidata data type is external-id — item-valued or media properties (e.g. P31 instance-of, P18 image) are rejected rather than returning an empty match. Known value forms are normalized automatically. Surrounding whitespace is trimmed. Resolver prefixes are stripped, in any case and with https://, http://, or no scheme: doi.org/, dx.doi.org/, www.doi.org/, and doi: for DOIs; pubmed.ncbi.nlm.nih.gov/, www.ncbi.nlm.nih.gov/pubmed/, and PMID: for PubMed IDs; orcid.org/, www.orcid.org/, and orcid: for ORCID iDs; openalex.org/ and api.openalex.org/ with an optional entity path for OpenAlex IDs; and the title, name, company, and event pages of imdb.com, www.imdb.com, and m.imdb.com for IMDb IDs; ror.org/ for ROR; and arxiv.org/abs/ or arXiv: for arXiv. PMC is stripped from numeric PMCIDs, and ISNI values displayed in four space-separated groups are compacted. DOIs are uppercased, ORCID iDs regrouped with hyphens and an uppercase X check character, and IMDb IDs lowercased. An OpenAlex ID is stored with its entity letter in either case, so it is tried as given and then with that letter in the other case. Valid ISBN-13 (P212) and ISBN-10 (P957) inputs are tried as given first, followed by hyphenated and compact forms of the same scheme.',
+    'Look up a Wikidata entity by an external identifier such as a DOI, PubMed ID, ORCID iD, OpenAlex ID, or IMDb ID. Returns match=<entity> on success, match=null when not found, and match=null with multipleMatches populated when a Wikidata data integrity issue causes more than one entity to claim the same external ID. The identifier matches through statements of every rank — entities holding it at best rank first, then at another non-deprecated rank, then deprecated — and each match reports the rank of the statement it was found through. The lookup searches both the main Wikidata graph and the scholarly-article graph, where scholarly articles and the DOIs and PubMed IDs on them live; when one does not answer, the result covers the other, with unavailableGraphs naming the one missed. Common cross-server join use cases: CrossRef DOI → Wikidata paper QID (P356), PubMed PMID → Wikidata paper QID (P698), ORCID → author QID (P496), OpenAlex ID → entity QID (P10283). The property must be one whose Wikidata data type is external-id — item-valued or media properties (e.g. P31 instance-of, P18 image) are rejected rather than returning an empty match. Known value forms are normalized automatically. Surrounding whitespace is trimmed. Resolver prefixes are stripped, in any case and with https://, http://, or no scheme: doi.org/, dx.doi.org/, www.doi.org/, and doi: for DOIs; pubmed.ncbi.nlm.nih.gov/, www.ncbi.nlm.nih.gov/pubmed/, and PMID: for PubMed IDs; orcid.org/, www.orcid.org/, and orcid: for ORCID iDs; openalex.org/, api.openalex.org/, and explore.openalex.org/ with an optional entity path for OpenAlex IDs; and the title, name, company, and event pages of imdb.com, www.imdb.com, and m.imdb.com for IMDb IDs; ror.org/ for ROR, PMC article URLs on NCBI and Europe PMC, isni.org/isni/, www.isni.org/isni/, and isni-url.oclc.nl/isni/ for ISNI, and arxiv.org/abs/, arxiv.org/pdf/ (with or without .pdf), or arXiv: for arXiv. OpenAlex, ROR, PMC, ISNI, and arXiv accept one trailing slash. ROR IDs are lowercased, PMC is stripped from numeric PMCIDs, and ISNI groups separated by spaces or hyphens are compacted with an uppercase X check character. A modern or legacy arXiv ID with a version is tried first at every rank before the unversioned ID. DOIs are uppercased, ORCID iDs regrouped with hyphens and an uppercase X check character, and IMDb IDs lowercased. An OpenAlex ID is stored with its entity letter in either case, so it is tried as given and then with that letter in the other case. Valid ISBN-13 (P212) and ISBN-10 (P957) inputs are tried as given first, followed by hyphenated and compact forms of the same scheme.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -280,7 +291,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
       .string()
       .min(1)
       .describe(
-        'The external identifier value to look up (e.g., "10.1038/nature01234" for a DOI, "32283226" for a PubMed ID, "0000-0002-1825-0097" for an ORCID, "A5035517966" for an OpenAlex ID, "tt0111161" for an IMDb ID). Accepts resolver or page URLs for DOI, PubMed, ORCID, OpenAlex, IMDb, and ROR, and abs URLs for arXiv. Also accepts PMC-prefixed PMCIDs, four space-separated ISNI groups, arXiv: labels, and ISBN-13 (P212) or ISBN-10 (P957) with or without hyphens or an ISBN label.',
+        'The external identifier value to look up (e.g., "10.1038/nature01234" for a DOI, "32283226" for a PubMed ID, "0000-0002-1825-0097" for an ORCID, "A5035517966" for an OpenAlex ID, "tt0111161" for an IMDb ID). Accepts resolver or page URLs for DOI, PubMed, ORCID, OpenAlex, IMDb, ROR, PMC, ISNI, and arXiv (abs or pdf, optional .pdf on PDF paths). Versioned arXiv IDs match at any rank before the base ID. Also accepts PMC-prefixed PMCIDs, four ISNI groups separated by spaces or hyphens, arXiv: labels, and ISBN-13 (P212) or ISBN-10 (P957) with or without hyphens or an ISBN label.',
       ),
     language: languageCode()
       .default(DEFAULT_LANGUAGE)
@@ -316,7 +327,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
     value: z
       .string()
       .describe(
-        'The first value searched (may differ from input due to canonicalization). Alternate forms for OpenAlex IDs, numbered IMDb ceremonies, and ISBNs match only when no entity holds an earlier form.',
+        'The first value searched (may differ from input due to canonicalization). Alternate forms for OpenAlex IDs, numbered IMDb ceremonies, versioned arXiv IDs, and ISBNs match only when no entity holds an earlier form.',
       ),
     unavailableGraphs: z
       .array(
@@ -347,9 +358,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
     unrecognizedLanguages: z
       .array(z.string())
       .optional()
-      .describe(
-        'Requested term-language code Wikidata rejected before applying the multilingual fallback.',
-      ),
+      .describe('Requested code Wikidata does not recognize as a term language.'),
   }),
 
   /**
@@ -390,6 +399,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
   ],
 
   async handler(input, ctx) {
+    const startedAtMs = performance.now();
     const prop = normalizeId(input.property);
     if (!isPId(prop)) {
       throw ctx.fail(
@@ -517,15 +527,16 @@ LIMIT ${MULTIPLE_MATCH_CAP + 1}`;
         `More than ${MULTIPLE_MATCH_CAP} entities claim this external identifier; multipleMatches lists ${MULTIPLE_MATCH_CAP} of them. List every claimant with wikidata_sparql_query.`,
       );
     }
-    const unrecognized = shownClaimants.some(
-      (row) => row.label === undefined && row.multilingualLabel !== undefined,
-    )
-      ? await restSvc.unrecognizedTermLanguages([input.language], ctx.signal)
+    const check = shownClaimants.some((row) => row.label === undefined)
+      ? await restSvc.unrecognizedTermLanguages([input.language], ctx.signal, startedAtMs)
       : [];
+    const unrecognized = check === 'expired' ? undefined : check;
     if (!unrecognized) {
-      notices.push(
-        `Wikidata's term-language list was unavailable. This code went unchecked: ${input.language}.`,
-      );
+      const reason =
+        check === 'expired'
+          ? 'The term-language check ran out of time.'
+          : "Wikidata's term-language list was unavailable.";
+      notices.push(`${reason} This code went unchecked: ${input.language}.`);
     } else if (unrecognized.length > 0) {
       notices.push(
         `Wikidata did not recognize this term-language code: ${input.language}. Use a code such as en or ja.`,

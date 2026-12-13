@@ -341,6 +341,34 @@ describe('wikidataGetLabels', () => {
   });
 
   it('formats labels with IDs', () => {
+    const direct = wikidataGetLabels.format!({
+      entities: { Q294: { labels: { en: 'Icelandic' }, descriptions: {} } },
+      found: 1,
+      notFound: [],
+      languages: ['en'],
+    });
+    expect(direct).toEqual([
+      { type: 'text', text: '**Languages:** en | **Found:** 1\n\n**Q294:** Icelandic' },
+    ]);
+  });
+
+  it('renders redirect mappings without adding the target to the resolved rows', () => {
+    const blocks = wikidataGetLabels.format!({
+      entities: { Q13154182: { labels: { en: 'Icelandic' }, descriptions: {} } },
+      redirects: { Q13154182: 'Q294' },
+      found: 1,
+      notFound: [],
+      languages: ['en'],
+    });
+    expect(blocks).toEqual([
+      {
+        type: 'text',
+        text: '**Languages:** en | **Found:** 1\n**Redirects:** Q13154182 → Q294\n\n**Q13154182:** Icelandic',
+      },
+    ]);
+  });
+
+  it('formats multilingual labels with IDs', () => {
     const output = {
       entities: {
         Q76: {

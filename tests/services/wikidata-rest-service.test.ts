@@ -11,12 +11,14 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { wikidataGetEntity } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { wikidataGetLabels } from '@/mcp-server/tools/definitions/get-labels.tool.js';
 import { wikidataGetSitelinks } from '@/mcp-server/tools/definitions/get-sitelinks.tool.js';
 import { wikidataGetStatements } from '@/mcp-server/tools/definitions/get-statements.tool.js';
 import type { RawStatement } from '@/services/wikidata/types.js';
 import {
   collectLabelPids,
   collectLabelQids,
+  getWikidataRestService,
   initWikidataRestService,
   isEntityNotFoundError,
   isPId,
@@ -163,9 +165,91 @@ describe('WikidataRestService', () => {
       });
       expect(result.structuredContent).toMatchObject({
         labels: { jp: 'Multilingual label' },
-        notice: expect.stringContaining('unchecked'),
+        notice: "Wikidata's term-language list was unavailable. These codes went unchecked: jp.",
       });
-      expect(textOf(result)).toContain('unchecked');
+      expect(textOf(result)).toContain(
+        "Wikidata's term-language list was unavailable. These codes went unchecked: jp.",
+      );
+    });
+
+    describe('optional catalog deadline', () => {
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      });
+
+      it.each([true, false])(
+        'after a slow entity fetch uses only cached codes (warm=%s)',
+        async (warm) => {
+          const service = getWikidataRestService();
+          respondWith(termLanguages);
+          if (warm) await service.unrecognizedTermLanguages(['ja'], new AbortController().signal);
+          vi.spyOn(service, 'fetchEntity').mockImplementationOnce(async () => {
+            vi.advanceTimersByTime(55_000);
+            return { id: 'Q42', type: 'item', labels: { ja: 'Exact' } };
+          });
+          const result = await runToolContract(wikidataGetEntity, {
+            id: 'Q42',
+            fields: ['labels'],
+            languages: ['ja', 'jp'],
+          });
+          expect(mockFetch).toHaveBeenCalledTimes(warm ? 1 : 0);
+          expect(result.structuredContent).toMatchObject({
+            labels: { ja: 'Exact' },
+            notice: expect.stringContaining(warm ? 'did not recognize' : 'unchecked'),
+          });
+          expect(textOf(result)).toContain(warm ? 'did not recognize' : 'unchecked');
+          if (!warm) {
+            const notice =
+              'The term-language check ran out of time. These codes went unchecked: jp.';
+            expect(result.structuredContent).toHaveProperty('notice', notice);
+            expect(textOf(result)).toContain(notice);
+          }
+        },
+      );
+
+      it('expires one waiter without cancelling a shared refresh', async () => {
+        const service = makeService();
+        const response = Promise.withResolvers<Response>();
+        mockFetch.mockReturnValue(response.promise);
+        const caller = new AbortController();
+        const startedAtMs = performance.now();
+        vi.advanceTimersByTime(54_990);
+        const first = service.unrecognizedTermLanguages(['jp'], caller.signal, startedAtMs);
+        const second = service.unrecognizedTermLanguages(['jp'], new AbortController().signal);
+        const settled = vi.fn();
+        const observed = first.then(settled);
+        await vi.advanceTimersByTimeAsync(9);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mockFetch.mock.calls[0]?.[1]?.signal.aborted).toBe(false);
+        response.resolve(jsonResponse(termLanguages));
+        await observed;
+        expect(settled).toHaveBeenCalledWith('expired');
+        await expect(second).resolves.toEqual(['jp']);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+
+      it('aborts the last expired refresh and keeps caller cancellation authoritative', async () => {
+        const service = makeService();
+        const response = Promise.withResolvers<Response>();
+        mockFetch.mockReturnValue(response.promise);
+        const caller = new AbortController();
+        const startedAtMs = performance.now();
+        vi.advanceTimersByTime(54_999);
+        const pending = service.unrecognizedTermLanguages(['jp'], caller.signal, startedAtMs);
+        await vi.advanceTimersByTimeAsync(1);
+        response.resolve(jsonResponse(termLanguages));
+        await expect(pending).resolves.toBe('expired');
+        expect(mockFetch.mock.calls[0]?.[1]?.signal.aborted).toBe(true);
+        caller.abort();
+        await expect(
+          service.unrecognizedTermLanguages(['jp'], caller.signal, startedAtMs),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+      });
     });
 
     it('shares a refresh while independently cancelling one caller', async () => {
@@ -498,6 +582,132 @@ describe('WikidataRestService', () => {
   });
 
   describe('fetchLabels — mixed batches', () => {
+    const icelandic = { id: 'Q294', labels: { en: label('Icelandic') } };
+    const merged = { ...icelandic, redirects: { from: 'Q13154182', to: 'Q294' } };
+
+    it.each([
+      { ids: ['Q13154182'], entities: { Q13154182: merged }, found: 1 },
+      { ids: ['Q13154182', 'Q294'], entities: { Q13154182: merged, Q294: icelandic }, found: 2 },
+    ])('keeps requested keys and counts for $ids', async ({ ids, entities, found }) => {
+      initWikidataRestService({} as AppConfig, {} as StorageService);
+      respondWith({ entities });
+      const result = await runToolContract(wikidataGetLabels, { ids: [...ids, 'wd:q13154182'] });
+      expect(result.structuredContent).toMatchObject({ found, notFound: [] });
+      expect(
+        Object.keys(wikidataGetLabels.output!.parse(result.structuredContent).entities),
+      ).toEqual(ids);
+      expect(textOf(result)).toContain('**Q13154182:** Icelandic');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(new URL(urlOf(0)).searchParams.get('ids')).toBe(ids.join('|'));
+      expect(result.structuredContent).toHaveProperty('redirects', { Q13154182: 'Q294' });
+      expect(textOf(result)).toContain('**Redirects:** Q13154182 → Q294');
+    });
+
+    it('keeps redirect order across chunks, drops missing entries and keeps language warnings', async () => {
+      initWikidataRestService({} as AppConfig, {} as StorageService);
+      const ids = ['Q13154182', ...Array.from({ length: 49 }, (_, i) => `Q${i + 1}`), 'Q20793034'];
+      respondOnceWith({
+        entities: {
+          Q13154182: merged,
+          Q1: { missing: '', redirects: { from: 'Q1', to: 'Q294' }, id: 'Q294' },
+        },
+        warnings: [
+          { module: 'wbgetentities', code: 'unrecognizedvalues', data: { values: ['xyz'] } },
+        ],
+      });
+      respondOnceWith({
+        entities: { Q20793034: { id: 'Q296', redirects: { from: 'Q20793034', to: 'Q296' } } },
+      });
+      const result = await runToolContract(wikidataGetLabels, { ids, languages: ['en', 'xyz'] });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(result.structuredContent).toMatchObject({
+        found: 2,
+        notFound: ids.slice(1, 50),
+        unrecognizedLanguages: ['xyz'],
+        notice: expect.stringContaining('xyz'),
+      });
+      expect(result.structuredContent).toHaveProperty('redirects', {
+        Q13154182: 'Q294',
+        Q20793034: 'Q296',
+      });
+      expect(textOf(result)).toContain('**Redirects:** Q13154182 → Q294, Q20793034 → Q296');
+      expect(textOf(result)).toContain('**Unrecognized languages:** xyz');
+    });
+
+    it('keeps a redirect target deferred when only the source fits in this call', async () => {
+      initWikidataRestService({} as AppConfig, {} as StorageService);
+      const ids = ['Q13154182', ...Array.from({ length: 499 }, (_, i) => `P${i + 1}`), 'Q294'];
+      respondOnceWith({ entities: { Q13154182: merged, Q294: icelandic } });
+      respondWith({ entities: {} });
+      const result = await runToolContract(wikidataGetLabels, { ids });
+      expect(mockFetch).toHaveBeenCalledTimes(10);
+      expect(result.structuredContent).toMatchObject({
+        found: 1,
+        deferredIds: ['Q294'],
+        redirects: { Q13154182: 'Q294' },
+      });
+      expect(result.structuredContent).not.toHaveProperty('entities.Q294');
+      expect(textOf(result)).toContain('**Deferred:** Q294');
+      expect(textOf(result)).toContain('**Redirects:** Q13154182 → Q294');
+    });
+
+    it('reports only explicit redirects consistent with the requested ID and resolved entity', async () => {
+      const entities = {
+        Q1: { id: 'Q294' },
+        Q2: { id: 'Q294', redirects: { from: 'Q1', to: 'Q294' } },
+        Q3: { id: 'Q294', redirects: { from: 'Q3', to: 'Q295' } },
+        Q4: { id: 'Q4', redirects: { from: 'Q4', to: 'Q4' } },
+        Q5: { id: 'Q6\n# heading', redirects: { from: 'Q5', to: 'Q6\n# heading' } },
+        Q6: { redirects: { from: 'Q6' } },
+        P1: { id: 'P2', redirects: { from: 'P1', to: 'P2' } },
+      };
+      respondWith({ entities });
+      const result = await makeService().fetchLabels(
+        Object.keys(entities),
+        ['en'],
+        createMockContext(),
+      );
+      expect(result.redirects).toEqual({ P1: 'P2' });
+    });
+
+    it('labels statement values by source ID without changing their identity', async () => {
+      initWikidataRestService({} as AppConfig, {} as StorageService);
+      respondOnceWith({
+        P37: [
+          {
+            id: 'Q189$language',
+            rank: 'normal',
+            property: { id: 'P37', data_type: 'wikibase-item' },
+            value: { type: 'value', content: 'Q13154182' },
+          },
+        ],
+      });
+      respondOnceWith({ entities: { Q13154182: merged } });
+      const result = await runToolContract(wikidataGetStatements, {
+        id: 'Q189',
+        properties: ['P37'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        labelsResolved: true,
+        statements: { P37: [{ value: { qid: 'Q13154182', label: 'Icelandic' } }] },
+      });
+      expect(result.structuredContent).not.toHaveProperty('redirects');
+      expect(textOf(result)).toContain('Q13154182');
+      expect(textOf(result)).toContain('Icelandic');
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('omits redirects for a missing ID and a direct hit', async () => {
+      respondWith({ entities: { Q294: icelandic, Q999999999: { id: 'Q999999999', missing: '' } } });
+      const result = await makeService().fetchLabels(
+        ['Q294', 'Q999999999'],
+        ['en'],
+        createMockContext(),
+      );
+      expect(result).not.toHaveProperty('redirects');
+      expect(Object.keys(result.entities)).toEqual(['Q294']);
+    });
+
     /** The #14 defect: one out-of-range ID collapsed the whole batch to zero results. */
     it('returns the valid members when one out-of-range ID rejects the batch', async () => {
       respondOnceWith(noSuchEntity('Q999999999999'));

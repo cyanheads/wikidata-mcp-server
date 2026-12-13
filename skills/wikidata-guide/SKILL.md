@@ -4,7 +4,7 @@ description: Use wikidata_* tools to identify entities, verify qualified claims,
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -21,7 +21,7 @@ Use Wikidata for structured relationships, identifiers, multilingual entity name
 
 ## Gates
 
-1. **Settle identity before joining facts.** When present, read `match.text` to see which alias matched, then compare candidate descriptions and relevant statements with the known person, place, or work. Search rank and matching labels alone are insufficient. If candidates remain indistinguishable, report the ambiguity or ask for the missing discriminator.
+1. **Settle identity before joining facts.** When present, read `match.text` to see which alias matched, then compare candidate descriptions and relevant statements with the known person, place, or work. Search rank and matching labels alone are insufficient. If candidates remain indistinguishable, report the ambiguity or ask for the missing discriminator. Before counting distinct entities from `wikidata_get_labels`, apply `redirects` to the requested IDs. A merged ID and its target can both count toward `found`.
 2. **Separate resolver outcomes.** Inspect `multipleMatches` before interpreting a null match as a miss; fetch candidates to disambiguate them. Check `unavailableGraphs` too: a graph named there (`wikidata_main` or `scholarly_articles`) was not searched, so retry before calling the result a miss. An ordinary null means no indexed match, not proof of absence: the Query Service can lag the live wiki. Inspect known candidate entities directly when recent edits matter. A match's `rank` says how the entity holds the identifier; `deprecated` usually means a retired or mistaken ID, so confirm the entity before relying on it.
 3. **Retrieve claims before citing them.** A `kind: "outline"` response contains an inventory, not the statements or entity fields. Follow `retrieval_notice`; do not turn section names or counts into evidence.
 4. **Read statement context before making a factual conclusion.** Inspect rank, qualifiers, and references, keeping each reference's parts together. Preferred rank can express recency or consensus; it does not alone establish that a value is current. For a property's current-best values, `rank: "best"` on `wikidata_get_statements` keeps the preferred statements, or the normal ones when none is preferred, and never deprecated ones — the same statements SPARQL's truthy `wdt:` reads. Check time qualifiers for time-sensitive claims, and state when Wikidata supplies no supporting reference.
@@ -42,7 +42,7 @@ If the entity fetch outlines statements, switch to `wikidata_get_statements`. Us
 
 ### Join an external record to Wikidata and Wikipedia
 
-Start with the identifier in the source record and resolve it with `wikidata_resolve_external_id`. The tool echoes the value searched. It normalizes recognized forms for DOI, PubMed, ORCID, OpenAlex, IMDb, PMCID, ROR, ISNI, arXiv, ISBN-10 (P957), and ISBN-13 (P212). For ISBNs, the supplied spelling takes priority over other spellings of the same ISBN. For other schemes, supply the stored form; only surrounding whitespace is trimmed. The lookup searches both the main and scholarly-article graphs. On ambiguity, compare candidate entities against the source record. On success, retrieve the needed statements or use `wikidata_get_sitelinks` for article URLs. No sitelink means no link was returned for that item and selection, not that Wikipedia has no relevant article.
+Start with the identifier in the source record and resolve it with `wikidata_resolve_external_id`. The tool echoes the first form searched. It normalizes recognized forms for DOI, PubMed, ORCID, OpenAlex, IMDb, PMCID, ROR, ISNI, arXiv, ISBN-10 (P957), and ISBN-13 (P212). For ISBNs, the supplied spelling takes priority over other spellings of the same ISBN. For arXiv, keep the version suffix. The resolver prefers an exact version but can match the base ID, so check P818 on the returned item before attributing a finding to a specific revision. For schemes outside this list, supply the stored form. The tool trims surrounding whitespace. The lookup searches both the main and scholarly-article graphs. On ambiguity, compare candidate entities against the source record. On success, retrieve the needed statements or use `wikidata_get_sitelinks` for article URLs. No sitelink means no link was returned for that item and selection, not that Wikipedia has no relevant article.
 
 ### Query relationships or aggregate a set
 

@@ -87,6 +87,8 @@ export type WbDescription = { language: string; value: string };
 
 export type WbEntity = {
   id: string;
+  /** On a merged entity, the map key is the source and id is the target. */
+  redirects?: { from: string; to: string };
   type?: string;
   labels?: Record<string, WbLabel>;
   descriptions?: Record<string, WbDescription>;

@@ -4,7 +4,7 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import {
   getWikidataRestService,
@@ -24,11 +24,27 @@ export const wikidataEntityResource = resource('wikidata://entity/{id}', {
     id: z.string().describe('Q-ID (e.g., "Q76") or P-ID (e.g., "P31") of the entity.'),
   }),
 
+  errors: [
+    {
+      reason: 'invalid_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The resource ID is not a Wikidata Q-ID or P-ID.',
+      recovery: 'Supply a Q-ID or P-ID such as Q42 or P31.',
+    },
+    {
+      reason: 'entity_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The Wikidata ID is unassigned or out of range.',
+      recovery: 'Verify the ID with wikidata_search_entities or wikidata_get_labels.',
+    },
+  ],
+
   async handler(params, ctx) {
     const id = normalizeId(params.id);
 
     if (!isQId(id) && !isPId(id)) {
-      throw validationError(
+      throw ctx.fail(
+        'invalid_id',
         `"${params.id}" is not a valid Wikidata ID. Expected Q+digits (e.g., Q76) or P+digits (e.g., P31).`,
         { id: params.id },
       );
@@ -42,7 +58,12 @@ export const wikidataEntityResource = resource('wikidata://entity/{id}', {
       entity = await svc.fetchEntity(id, ctx);
     } catch (err) {
       if (isEntityNotFoundError(err)) {
-        throw notFound(`No Wikidata entity found for ID "${id}".`, { id }, { cause: err as Error });
+        throw ctx.fail(
+          'entity_not_found',
+          `No Wikidata entity found for ID "${id}".`,
+          { id },
+          { cause: err },
+        );
       }
       throw err;
     }

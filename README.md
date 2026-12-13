@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/wikidata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/wikidata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/wikidata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/wikidata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/wikidata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/wikidata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -69,7 +69,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 - Q-IDs (e.g. `Q76`) fetch items and P-IDs (e.g. `P31`) fetch properties; `fields` selects `labels`, `descriptions`, `aliases`, `statements`, or `sitelinks`, and narrows the upstream fetch. Omission and `fields: []` both select all categories
 - `id` may be bare, an entity URI (`http://www.wikidata.org/entity/Q76`), a Wikidata page URL (`https://www.wikidata.org/wiki/Q76` or `/wiki/Property:P31` on the same host), or `wd:Q76`, as on `wikidata_get_labels`, `wikidata_get_statements`, and `wikidata_get_sitelinks`
 - A merged ID returns the canonical `id` and the requested `redirectedFrom` on the entity, statement, and sitelink tools.
-- `languages` filters multilingual maps to the requested codes. For missing terms, `unrecognizedLanguages` names codes rejected by Wikidata. Recognized codes can use `mul`. If the language list is unavailable, the tool keeps the fallback and reports that the codes went unchecked.
+- `languages` filters labels, descriptions and aliases. When a selected term is missing, `unrecognizedLanguages` identifies rejected codes even if the entity has no multilingual (`mul`) fallback. If Wikidata’s language list is unavailable, a notice says which codes went unchecked and the tool keeps any fallback.
 - An entity too large to inline returns an outline of field categories with byte sizes; its `retrieval_notice` names a `fields` set that fits and points oversized statements or sitelinks to the tool that can narrow them
 
 ---
@@ -79,6 +79,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 - Up to 500 distinct IDs per call via the MediaWiki `wbgetentities` API (batched 50 at a time), with up to 50 language codes per request; `ids` takes up to 10,000 entries, and distinct IDs past the first 500 come back in `deferredIds` to send in a follow-up call
 - IDs may be bare (`Q76`), entity URIs (`http://www.wikidata.org/entity/Q76`), Wikidata page URLs, or `wd:Q76`
 - Reports a `found` count and `notFound` IDs for partial results; malformed entries come back in `invalid` and fail the call (`invalid_ids`) only when no valid ID remains
+- `entities` stays keyed by the requested IDs. When an ID redirects, `redirects` maps it to the target. Requesting both `Q13154182` and `Q294` returns both entries, `found: 2` and `redirects: { "Q13154182": "Q294" }`.
 - `unrecognizedLanguages` names requested codes that Wikidata rejected. Recognized languages still return their labels and descriptions.
 
 ---
@@ -115,12 +116,13 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 
 ### `wikidata_resolve_external_id` <sub>tool</sub>
 
-- Resolves external IDs to Q-IDs, including DOI, PMID, ORCID, OpenAlex and IMDb IDs. Recognized input forms also include `PMC`-prefixed PMCIDs (P932), ROR URLs (P6782), spaced ISNIs (P213), and arXiv labels or abstract URLs (P818).
+- Resolves external IDs to Q-IDs, including DOI, PMID, ORCID, OpenAlex and IMDb IDs. Also recognizes PMC article URLs and `PMC`-prefixed IDs (P932), ROR URLs and mixed-case IDs (P6782), grouped ISNIs and ISNI URLs (P213), and arXiv labels, abstract URLs and PDF URLs (P818).
+- For a versioned arXiv ID such as `math/0312314v1`, `value` keeps the version. A claim for that version takes priority over any claim for the base ID, regardless of rank.
 - ISBN-13 (P212) and ISBN-10 (P957) keep the supplied spelling first. A valid ISBN can also match its hyphenated or compact spelling within the same scheme.
 - The property must have data type `external-id`; item-valued or media properties (e.g. `P31`, `P18`) are rejected
 - Searches the main graph and the scholarly-article graph (where scholarly articles and their DOIs and PMIDs live) in parallel; a graph that does not answer is named in `unavailableGraphs`, and the result covers the other
-- Matches through statements of every rank, entities holding the ID at best rank first, then another non-deprecated rank, then deprecated; `match.rank` reports the statement's rank (`deprecated` usually means a retired or mistaken ID)
-- Returns `match=null` when not found (the Query Service lags the live wiki, so null is not proof of absence) and `multipleMatches` (at most 5) when more than one entity claims the same ID; labels prefer the requested `language`. A `mul` fallback is suppressed for a rejected code and retained with a notice when the language check is unavailable.
+- Within the first matching form, best-rank claims take priority, followed by other non-deprecated claims, then deprecated ones. `match.rank` reports the statement’s rank (`deprecated` usually means a retired or mistaken ID).
+- Returns `match=null` when not found (the Query Service lags the live wiki, so null is not proof of absence) and `multipleMatches` (at most 5) when more than one entity claims the same ID; labels prefer the requested `language`. If a displayed claimant lacks that label, the tool checks the language code. It names rejected codes in `unrecognizedLanguages` and suppresses `mul` for them. If the check fails, a notice accompanies the result and any fallback is retained.
 
 ---
 
@@ -128,7 +130,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 
 - Compact markdown summary — English label and description, the number of label languages with a sample of five, instance-of (`P31`), enwiki Wikipedia link, image (`P18`), and the number of properties with statements
 - Returned as `text/markdown`; for full entity data, use `wikidata_get_entity`
-- `id` is a Q-ID or P-ID, the same identifiers the tools take
+- Use a Q-ID or P-ID. `resources/read` returns `error.data.reason` of `invalid_id` for malformed IDs or `entity_not_found` for unassigned or out-of-range IDs. `error.data.recovery.hint` gives the next step.
 
 ## Features
 
@@ -265,7 +267,7 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 
 See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rules. The short version:
 
-- Handlers throw, framework catches — no `try/catch` in tool logic
+- Handlers translate known failures with `ctx.fail()` and let the framework render errors
 - Use `ctx.log` for logging, `ctx.state` for storage
 - Register new tools and resources in the `createApp()` arrays
 - Wrap external API calls: validate raw → normalize to domain type → return output schema; never fabricate missing fields

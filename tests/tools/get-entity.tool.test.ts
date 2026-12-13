@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { wikidataGetEntity } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 
 const mockFetchEntity = vi.fn();
+const mockUnrecognizedTermLanguages = vi.fn().mockResolvedValue([]);
 
 /**
  * Stub only the service accessor — the I/O boundary. The module's pure helpers
@@ -20,7 +21,7 @@ vi.mock('@/services/wikidata/wikidata-rest-service.js', async (importOriginal) =
   ...(await importOriginal<typeof import('@/services/wikidata/wikidata-rest-service.js')>()),
   getWikidataRestService: () => ({
     fetchEntity: mockFetchEntity,
-    unrecognizedTermLanguages: async () => [],
+    unrecognizedTermLanguages: mockUnrecognizedTermLanguages,
   }),
 }));
 
@@ -64,6 +65,68 @@ describe('wikidataGetEntity', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+
+  it.each(['labels', 'descriptions', 'aliases'] as const)(
+    'checks missing %s without mul in request order',
+    async (field) => {
+      mockFetchEntity.mockResolvedValueOnce(mockEntity);
+      mockUnrecognizedTermLanguages.mockResolvedValueOnce(['jp', 'zz']);
+      const result = await runToolContract(wikidataGetEntity, {
+        id: 'Q76',
+        fields: [field],
+        languages: ['ab', 'en', 'JP', 'zz', 'jp'],
+      });
+      expect(mockUnrecognizedTermLanguages).toHaveBeenCalledWith(
+        ['ab', 'jp', 'zz'],
+        expect.any(AbortSignal),
+        expect.any(Number),
+      );
+      expect(result.structuredContent).toMatchObject({
+        [field]: { en: expect.anything() },
+        unrecognizedLanguages: ['jp', 'zz'],
+        notice: expect.stringContaining('jp, zz'),
+      });
+      const text = result.content?.map((block) => ('text' in block ? block.text : '')).join('\n');
+      expect(text).toContain('**Unrecognized languages:** jp, zz');
+      expect(text).toContain('did not recognize');
+    },
+  );
+
+  it('reports unchecked languages for a missing map without discarding exact terms', async () => {
+    mockFetchEntity.mockResolvedValueOnce({ id: 'Q76', type: 'item', labels: { en: 'Obama' } });
+    mockUnrecognizedTermLanguages.mockResolvedValueOnce(undefined);
+    const result = await runToolContract(wikidataGetEntity, {
+      id: 'Q76',
+      fields: ['labels', 'aliases'],
+      languages: ['en', 'jp'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      labels: { en: 'Obama' },
+      notice: expect.stringContaining('unchecked: en, jp'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('unrecognizedLanguages');
+    expect(
+      result.content?.map((block) => ('text' in block ? block.text : '')).join('\n'),
+    ).toContain('unchecked: en, jp');
+  });
+
+  it.each([
+    { fields: ['labels'], languages: ['en'] },
+    { fields: ['statements', 'sitelinks'], languages: ['jp'] },
+    { fields: ['aliases'], languages: [] },
+  ] as const)(
+    'skips the language catalog for $fields and $languages',
+    async ({ fields, languages }) => {
+      mockFetchEntity.mockResolvedValueOnce(mockEntity);
+      const result = await runToolContract(wikidataGetEntity, {
+        id: 'Q76',
+        fields: [...fields],
+        languages: [...languages],
+      });
+      expect(result.structuredContent).toMatchObject({ id: 'Q76', fieldsReturned: fields });
+      expect(mockUnrecognizedTermLanguages).not.toHaveBeenCalled();
+    },
+  );
 
   it('returns full entity for a valid Q-ID', async () => {
     mockFetchEntity.mockResolvedValue(mockEntity);

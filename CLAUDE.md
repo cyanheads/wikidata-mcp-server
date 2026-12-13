@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/wikidata-mcp-server
 **Version:** 0.4.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 **Domain:** Wikidata knowledge graph — entity search/fetch (REST API v1), SPARQL queries (Wikidata Query Service), batch label resolution (MediaWiki `wbgetentities`), and external ID lookup (DOI, PMID, ORCID, OpenAlex, IMDb).
@@ -23,7 +23,7 @@
 
 ## Core Rules
 
-- **Logic throws, framework catches.** Tool/resource handlers are pure — throw on failure, no `try/catch`. Plain `Error` is fine; the framework catches, classifies, and formats. Use error factories (`notFound()`, `validationError()`, etc.) when the error code matters.
+- **Logic throws, framework catches.** Declare caller-actionable failures in `errors` and throw with `ctx.fail()`. Catch an upstream error only to recover or translate a known failure. Let the framework classify and render other errors.
 - **Use `ctx.log`** for request-scoped logging. No `console` calls.
 - **Use `ctx.state`** for tenant-scoped storage. Never access persistence directly.
 - **Need input the caller didn't supply?** `return ctx.requestInput(...)` and read `ctx.inputs` when the handler is re-entered. Never `await` for user input mid-handler.
@@ -75,28 +75,9 @@ export const wikidataSearchEntities = tool('wikidata_search_entities', {
 
 ### Entity resource
 
-```ts
-import { resource, z } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
-import {
-  getWikidataRestService,
-  isPId,
-  isQId,
-  normalizeId,
-  resolveLangValue,
-} from '@/services/wikidata/wikidata-rest-service.js';
+When changing [`wikidata://entity/{id}`](./src/mcp-server/resources/definitions/entity.resource.ts), keep its `errors` contract aligned with `wikidata_get_entity`. Reject malformed IDs with `ctx.fail('invalid_id', …)` before fetching. Map only `isEntityNotFoundError` to `entity_not_found`. Preserve `data.id` for both failures. The framework adds the declared recovery hint to the JSON-RPC error.
 
-export const wikidataEntityResource = resource('wikidata://entity/{id}', {
-  description: 'Compact markdown summary of a Wikidata entity by Q-ID or P-ID.',
-  params: z.object({ id: z.string().describe('Q-ID or P-ID of the entity.') }),
-  async handler(params, ctx) {
-    const id = normalizeId(params.id);
-    if (!isQId(id) && !isPId(id)) throw validationError(`Invalid Wikidata ID: ${params.id}`, { id: params.id });
-    const entity = await getWikidataRestService().fetchEntity(id, ctx);
-    return `# ${resolveLangValue(entity.labels, 'en') ?? id}`;
-  },
-});
-```
+On a redirect, use the canonical ID in the Markdown heading and link, and retain the requested ID in the redirect line.
 
 ### Server config
 

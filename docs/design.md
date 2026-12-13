@@ -145,10 +145,13 @@ Adjacent properties with real cross-server value that are **not** external IDs. 
 | # | Call | Purpose |
 |:--|:-----|:--------|
 | 1 | `GET /v1/entities/items/{id}[?_fields=…]` or `GET /v1/entities/properties/{id}[?_fields=…]` | Entity data, narrowed server-side to the requested fields. `_fields` is omitted entirely when the caller wants everything. |
+| 2 | `wbcontentlanguages` for `term` (cached for 24 hours) | Check requested codes missing from a selected label, description or alias map. Skip the check when every requested term is present or the selection contains no terms. |
 | — | Client-side field + language filtering | Shapes the response: language narrowing, which the endpoint cannot do, plus a field filter that keeps the returned shape identical whether or not the fetch was narrowed. |
 | — | Overflow check | Over the byte budget, the field categories are returned as an outline instead of the data. |
 
 Statements come back raw and unlabelled — no label calls are made here; label resolution lives in `wikidata_get_statements`.
+
+The entity and external-ID tools share a term-language cache. A caller can wait for a refresh until 55 seconds after its handler started, leaving time to return the primary result. After that point a cache hit still works. A miss returns the result with a notice naming the unchecked codes. A cancelled or expired caller leaves the refresh running for other waiters.
 
 ### `wikidata_get_labels` (1–10 upstream calls)
 
@@ -173,6 +176,7 @@ Step 2 needs the IDs step 1 returns, covers only the returned window (identifier
 |:--|:-----|:--------|
 | 1 | `GET /v1/entities/properties/{id}?_fields=data_type` | Confirm the property's data type is `external-id` before spending a SPARQL call. `?_fields=data_type` answers in ~40 bytes. |
 | 2 | `POST /sparql` to the main graph and to the scholarly-article graph, each with the same lookup through `p:{P}`/`ps:{P}` statement nodes | Map external ID to QID, at every rank |
+| 3 | Same term-language cache as `wikidata_get_entity` | Check the code if any displayed claimant lacks a label in that language. No claimants means no check. |
 
 Step 1 is a gate, and a non-`external-id` property makes step 2 pointless (the SPARQL is valid but can never match), so it runs first. The two step-2 requests share one 20 s deadline.
 
@@ -223,7 +227,7 @@ Raw SPARQL forwarded to the endpoint; the result is read at most 4,000 rows deep
 - `fields: array<enum('labels','descriptions','aliases','statements','sitelinks')>` — optional. Omission and an empty list select all categories. A nonempty list is forwarded to `?_fields=`, so it narrows the fetch as well as the response.
 - `languages: array<string>` — optional language filter for labels/descriptions/aliases; omit, or send `[]`, for all languages. Client-side: the entity endpoint has no language parameter. Shared language-code schema; blank entries are dropped.
 
-**Output:** Entity data with the requested fields. When a requested term needs the multilingual fallback, the tool consults Wikidata’s term-language list. It names rejected codes in `unrecognizedLanguages` and discloses an unavailable list in a notice. When an ID redirects, the entity, statements and sitelinks tools return the canonical `id` and the requested `redirectedFrom`. The entity resource also uses the canonical ID in its heading and link. Entity `statements` preserve the raw qualifier and reference structure. Properties include `data_type`, and items can include `sitelinks`.
+**Output:** Entity data with the requested fields. A missing exact term triggers a check against Wikidata’s term-language list, even when the entity has no `mul` fallback. It names rejected codes in `unrecognizedLanguages` and discloses an unavailable list in a notice. When an ID redirects, the entity, statements and sitelinks tools return the canonical `id` and the requested `redirectedFrom`. The entity resource also uses the canonical ID in its heading and link. Entity `statements` preserve the raw qualifier and reference structure. Properties include `data_type`, and items can include `sitelinks`.
 
 Over the byte budget the response switches to `kind: "outline"` — the field categories with their sizes, largest first — and `retrieval_notice` names how to fetch each one. Sections are field categories rather than top-level result keys, since an outline naming `id` or `fieldsReturned` would advertise a re-call `fields` rejects.
 
@@ -250,7 +254,9 @@ Both checks go through `sizeOf`, the same serialization and UTF-8 byte count the
 - `ids: array<string>` — 1–10,000 entries; Q-IDs or P-IDs, bare (`Q76`), as an entity URI (`http://www.wikidata.org/entity/Q76`), a Wikidata page URL, or `wd:Q76`. Duplicates count once, and the first 500 distinct IDs resolve.
 - `languages: array<string>` — up to 50 Wikidata language codes; default `['en']`, which `[]` also gets. Shared language-code schema; blank entries are dropped.
 
-**Output:** `{ entities, found, notFound, invalid?, deferredIds?, languages, unrecognizedLanguages? }`. Each found ID maps to labels and descriptions keyed by the requested languages. `languages` echoes the normalized selection. `unrecognizedLanguages` lists codes rejected by Wikidata, once in request order. If all are rejected, found entities have empty term maps. `invalid` lists malformed IDs. `deferredIds` holds distinct IDs past the first 500 in input order for a follow-up call.
+**Output:** `{ entities, redirects?, found, notFound, invalid?, deferredIds?, languages, unrecognizedLanguages? }`. Each found ID maps to labels and descriptions keyed by the requested languages. `languages` echoes the normalized selection. `unrecognizedLanguages` lists codes rejected by Wikidata, once in request order. If all are rejected, found entities have empty term maps. `invalid` lists malformed IDs. `deferredIds` holds distinct IDs past the first 500 in input order for a follow-up call.
+
+`entities` and `found` refer to distinct requested IDs after normalization. When MediaWiki reports a redirect on a found entry, `redirects` maps the requested ID to its target without a second lookup. A request for `Q13154182` and `Q294` returns both keys, `found: 2` and `redirects: { "Q13154182": "Q294" }`. Requesting only the source returns the same mapping and just the source entry. The map is omitted when no entry redirects.
 
 **Errors:**
 - `invalid_ids` (`ValidationError`): no entry is a Q-ID or P-ID in any accepted form. A call with at least one valid ID succeeds and returns the malformed entries in `invalid`.
@@ -373,7 +379,7 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 **Input schema:**
 - `property: string` — P-ID of the external ID property (e.g., `"P356"` for DOI, `"P698"` for PubMed ID, `"P496"` for ORCID, `"P10283"` for OpenAlex ID)
 - `value: string` — the external ID value (e.g., `"10.1038/nature01234"`)
-- `language: string` — language for label/description, default `'en'`. Shared language-code schema. The entity and resolver tools check missing terms against the 24-hour term-language cache before substituting `mul`. Rejected codes appear in `unrecognizedLanguages`. If Wikidata cannot supply the list, a notice discloses the unchecked fallback.
+- `language: string` — language for label/description, default `'en'`. Shared language-code schema. If a displayed claimant lacks the requested label, check the code even when the claimant also lacks `mul`. A rejected code appears in `unrecognizedLanguages` and suppresses the fallback. If Wikidata cannot supply the list, the result retains any fallback and reports that the code went unchecked.
 
 **Output:** `{ match, property, value, unavailableGraphs?, multipleMatches?, unrecognizedLanguages?, notice? }`. `match` is `{ id, label, description, url, rank }` — QID, display name, description, Wikidata entity page URL, and the rank of the statement the entity holds the identifier through (`deprecated` usually means a retired or mistaken ID) — or `null` when no match found (not an error — clean absence signal). A null match is not proof of absence: the Query Service lags the live wiki, so it can mean "not yet indexed", and a graph named in `unavailableGraphs` was not searched. The `match` field's description says so, since that ambiguity decides whether a caller retries. `multipleMatches` (`{ id, label, rank }`, at most 5) is present, with `match` null, when more than one entity claims the identifier at the same rank tier; a `notice` says when more than 5 claim it. `unavailableGraphs` (`wikidata_main`, `scholarly_articles`) names a graph that did not answer; the result then covers the other graph only.
 
@@ -385,20 +391,25 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 
 **Implementation note:** Uses SPARQL against statement nodes (`?item p:{P} ?statement . ?statement ps:{P} ?value`), matching a value held at any rank and reading each statement's rank — the only viable approach since the REST API has no "find by external ID" endpoint. The same query goes to the main graph and the scholarly-article graph in parallel. One `GET /v1/entities/properties/{id}?_fields=data_type` precedes it to enforce the `external-id` datatype; `?_fields=` trims that check to ~40 bytes against a 27–282KB full property payload.
 
-**Rank tiers:** claimants sort by form, then by tier: best-rank statements (exactly the statements the Query Service writes a truthy `wdt:` triple for), then other non-deprecated ones, then deprecated ones. The entities holding the identifier at the first form any entity holds, and within it at the best tier any holds it at, are the result, each entity once at its own best claim. An identifier some entity holds at best rank therefore resolves to the same entities a `wdt:` lookup returns; only identifiers held at no best rank reach the later tiers.
+**Rank tiers:** claimants sort by form, then by tier: best-rank statements (exactly the statements the Query Service writes a truthy `wdt:` triple for), then other non-deprecated ones, then deprecated ones. The entities holding the identifier at the first form any entity holds, and within it at the best tier any holds it at, are the result, each entity once at its own best claim. This makes version-specific arXiv claims win over base claims even when the base claim has a higher rank.
 
 **Graph availability:** a graph that fails to answer (`ServiceUnavailable`, `RateLimited`, `Timeout`, network failures included) is named in `unavailableGraphs` with a notice, and the other graph's answer stands. Both failing raises the main graph's error. A malformed lookup row raises a `SerializationError` rather than becoming a blank claimant.
 
 **Value normalization:** Wikidata stores some external IDs in a canonical form that differs from user input. The value is trimmed, then a resolver-prefix strip runs on it, feeding the bare identifier into the per-property cases:
 - **Surrounding whitespace:** trimmed for every property, before the strip and again after it (a `doi: ` label leaves a space). Without a trim ahead of the switch a padded DOI or IMDb ID reaches the SPARQL literal intact and answers a confident `match: null` for an identifier that resolves. The trim precedes the strip because the resolver patterns are `^`-anchored — a padded URL would not match, and the prefix would survive into the query.
-- **Resolver prefixes:** stripped in any case, with `https://`, `http://`, or no scheme, per property: `doi.org/`, `dx.doi.org/`, `www.doi.org/`, and `doi:` for P356; `pubmed.ncbi.nlm.nih.gov/`, `www.ncbi.nlm.nih.gov/pubmed/`, and `PMID:` for P698; `orcid.org/`, `www.orcid.org/`, and `orcid:` for P496; `openalex.org/` and `api.openalex.org/` with an optional entity path for P10283; the title, name, company, and event pages of `imdb.com`, `www.imdb.com`, and `m.imdb.com` for P345. DOIs and PMIDs are routinely copy-pasted or API-returned in resolver-URL form. Ordering is load-bearing: ORCID's reformat is gated on a length-16 check that URL text always defeats, so stripping after the per-property step would leave a URL-prefixed *unhyphenated* ORCID silently unformatted.
+- **Resolver prefixes:** stripped in any case, with `https://`, `http://`, or no scheme, per property: `doi.org/`, `dx.doi.org/`, `www.doi.org/`, and `doi:` for P356; `pubmed.ncbi.nlm.nih.gov/`, `www.ncbi.nlm.nih.gov/pubmed/`, and `PMID:` for P698; `orcid.org/`, `www.orcid.org/`, and `orcid:` for P496; `openalex.org/`, `explore.openalex.org/` and `api.openalex.org/` with an optional entity path for P10283; the title, name, company, and event pages of `imdb.com`, `www.imdb.com`, and `m.imdb.com` for P345. DOIs and PMIDs are routinely copy-pasted or API-returned in resolver-URL form. Ordering is load-bearing: ORCID's reformat is gated on a length-16 check that URL text always defeats, so stripping after the per-property step would leave a URL-prefixed *unhyphenated* ORCID silently unformatted.
 - **ISBN-10 (P957) and ISBN-13 (P212):** Retain the trimmed input first. For a valid ISBN of the selected scheme, try deduplicated hyphenated and compact forms, including when input has an ISBN label.
 - **DOI (P356):** Stored uppercase (e.g., `10.1038/NATURE01234`); the value is uppercased. A trailing slash is kept, since a DOI suffix can legitimately end in one.
 - **PubMed ID (P698):** Stored as plain integer string; a trailing slash is dropped.
 - **ORCID (P496):** Stored with hyphens in the `0000-0000-0000-000X` format, check character uppercase: the value is regrouped with hyphens and the `X` uppercased; a trailing slash is dropped.
 - **OpenAlex ID (P10283):** Stored with the entity letter in either case (`A5035517966`, `a5041957172`), and an ID resolves only in the case it is stored in, so the value is tried as given and then with the letter's case flipped.
 - **IMDb ID (P345):** Stored lowercase; the page path after the ID is dropped, except that a character page (`tt…/characters/nm…`) is kept whole. A numbered ceremony (`ev…/<year>/<n>`) is stored with its number only for a year that held two, so it is tried as given and then without the number.
-- **PMCID, ROR, ISNI, and arXiv (P932, P6782, P213, P818):** Convert a `PMC`-prefixed number, ROR resolver URL, four-group ISNI, or `arXiv:` label or abstract URL to its stored spelling. Preserve arXiv legacy paths and version suffixes.
+- **PMCID (P932)** accepts digits, a `PMC` prefix or an article URL from `pmc.ncbi.nlm.nih.gov`, `ncbi.nlm.nih.gov/pmc` or Europe PMC. The stored value is the number.
+- **ROR (P6782)** lowercases the ID, whether bare or in a `ror.org` URL.
+- **ISNI (P213)** accepts compact, spaced and hyphenated IDs and `/isni/` URLs from ISNI and OCLC. The stored value has no separators and an uppercase check letter.
+- **arXiv (P818)** accepts modern and legacy IDs, `arXiv:` labels, abstract URLs and PDF URLs with or without `.pdf`. One `VALUES` clause per graph searches the versioned ID first and the base ID second. Dropping the version would miss claims stored only as a specific revision, such as `math/0312314v1`.
+
+OpenAlex, PMCID, ROR, ISNI and arXiv identifiers accept one trailing slash. A slash at the end of a DOI remains part of its suffix.
 
 For other properties the trimmed value goes to the lookup as supplied. When an identifier has multiple search forms, a later form matches only if the earlier ones had no claimants. `value` reports the first form searched.
 
@@ -411,6 +422,8 @@ For other properties the trimmed value goes to the lookup as supplied. When an i
 **URI:** `wikidata://entity/{id}` where `{id}` is a Q-ID (e.g., `Q76`) or P-ID.
 
 **Content:** The entity's English label and description, the number of languages it has a label in with a sample of five, and a summary of the most common properties — instance-of (P31), image (P18), any Wikipedia URL (enwiki sitelink), and the number of properties with statements. Formatted as a compact markdown summary suitable for injection as context.
+
+`resources/read` returns `invalid_id` (`-32007`) for malformed IDs and `entity_not_found` (`-32001`) for unassigned or out-of-range IDs. The JSON-RPC error carries `data.id`, `data.reason` and `data.recovery.hint`. Other upstream errors retain their original classification.
 
 **Why a resource here:** Entity pages are stable, addressable by URI, and useful as injectable context before asking for detailed statements. A resource path lets clients that support it inject `wikidata://entity/Q76` directly into context rather than calling a tool.
 

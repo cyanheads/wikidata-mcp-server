@@ -18,6 +18,7 @@ import {
   normalizeExternalId,
   wikidataResolveExternalId,
 } from '@/mcp-server/tools/definitions/resolve-external-id.tool.js';
+import { WikidataRestService } from '@/services/wikidata/wikidata-rest-service.js';
 import {
   type SparqlQueryOptions,
   WikidataSparqlService,
@@ -908,6 +909,40 @@ describe('wikidataResolveExternalId', () => {
       expect(text(result)).toContain('**QID:** Q101469239');
     });
 
+    it.each([
+      { exact: false, expected: 'Q101469239', rank: 'normal' },
+      { exact: true, expected: 'Q123', rank: 'deprecated' },
+    ])(
+      'orders arXiv forms before ranks across graphs (exact=$exact)',
+      async ({ exact, expected, rank }) => {
+        byGraph({
+          main: answer({ ...claim('Q101469239', 'Base'), form: formBinding(1) }),
+          scholarly: exact
+            ? answer({
+                ...claim('Q123', 'Version'),
+                rank: rankBinding('Deprecated'),
+                best: bestBinding(false),
+              })
+            : answer(),
+        });
+        const result = await call({
+          property: 'P818',
+          value: 'https://arxiv.org/abs/2002.11618v1',
+        });
+        expect(mockQuery).toHaveBeenCalledTimes(2);
+        for (const [query] of mockQuery.mock.calls) {
+          expect(query).toContain('VALUES (?value ?form) { ("2002.11618v1" 0) ("2002.11618" 1) }');
+        }
+        expect(result.structuredContent).toMatchObject({
+          value: '2002.11618v1',
+          match: { id: expected, rank },
+        });
+        expect(text(result)).toContain('**Value searched:** 2002.11618v1');
+        expect(text(result)).toContain(`**QID:** ${expected}`);
+        expect(text(result)).toContain(`**Rank:** ${rank}`);
+      },
+    );
+
     it('lists claimants from both graphs as multipleMatches', async () => {
       byGraph({ main: answer(claim('Q1', 'Main')), scholarly: answer(claim('Q2', 'Scholarly')) });
 
@@ -1286,6 +1321,89 @@ describe('wikidataResolveExternalId', () => {
     const uri = (qid: string) => ({ type: 'uri', value: `http://www.wikidata.org/entity/${qid}` });
     const literal = (value: string, lang: string) => ({ type: 'literal', value, 'xml:lang': lang });
 
+    it.each([
+      { rejected: ['jp'], expected: 'did not recognize' },
+      { rejected: undefined, expected: 'unchecked' },
+    ])('reports $expected for a claimant with neither label', async ({ rejected, expected }) => {
+      mockUnrecognizedTermLanguages.mockResolvedValueOnce(rejected);
+      mockQuery.mockResolvedValueOnce({
+        results: { bindings: [{ item: uri('Q107555821'), ...firstFormClaim }] },
+      });
+      mockQuery.mockRejectedValueOnce(timeout('Scholarly timeout'));
+      const result = await call({
+        property: 'P356',
+        value: '10.1038/s41586-021-03819-2',
+        language: 'jp',
+      });
+      expect(result.structuredContent).toMatchObject({
+        match: { id: 'Q107555821', label: '', description: '', rank: 'normal' },
+        unavailableGraphs: ['scholarly_articles'],
+        notice: expect.stringContaining(expected),
+      });
+      const text = result.content?.map((block) => ('text' in block ? block.text : '')).join('\n');
+      for (const token of [expected, 'jp', 'Q107555821', 'normal', 'scholarly_articles'])
+        expect(text).toContain(token);
+      if (rejected) {
+        expect(result.structuredContent).toHaveProperty('unrecognizedLanguages', ['jp']);
+        expect(text).toContain('**Unrecognized languages:** jp');
+      } else {
+        expect(result.structuredContent).not.toHaveProperty('unrecognizedLanguages');
+      }
+    });
+
+    it('skips the catalog for misses, exact labels and a missing label beyond the display cap', async () => {
+      const bindings = Array.from({ length: 5 }, (_, i) => ({
+        item: uri(`Q${i + 1}`),
+        ...firstFormClaim,
+        itemLabel: literal('Exact', 'en'),
+      }));
+      const args = { property: 'P356', value: '10.1234/dup' };
+      mockQuery.mockResolvedValue(noResultResponse);
+      expect((await call(args)).structuredContent).toMatchObject({ match: null });
+      mockQuery.mockResolvedValue(successResponse);
+      expect((await call(args)).structuredContent).toMatchObject({ match: { id: 'Q12345' } });
+      mockQuery.mockResolvedValue({
+        results: { bindings: [...bindings, { item: uri('Q6'), ...firstFormClaim }] },
+      });
+      expect((await call(args)).structuredContent).toMatchObject({
+        notice: expect.stringContaining('More than 5'),
+      });
+      expect(mockUnrecognizedTermLanguages).not.toHaveBeenCalled();
+    });
+
+    it('charges the datatype check and graph queries to the optional catalog deadline', async () => {
+      vi.useFakeTimers();
+      const fetch = vi.fn(() => Response.json({}));
+      vi.stubGlobal('fetch', fetch);
+      try {
+        const service = new WikidataRestService({} as AppConfig, {} as StorageService);
+        mockUnrecognizedTermLanguages.mockImplementationOnce(
+          service.unrecognizedTermLanguages.bind(service),
+        );
+        mockFetchPropertyDataType.mockImplementationOnce(async () => {
+          vi.advanceTimersByTime(36_000);
+          return 'external-id';
+        });
+        mockQuery.mockImplementationOnce(async () => {
+          vi.advanceTimersByTime(19_000);
+          return { results: { bindings: [{ item: uri('Q42'), ...firstFormClaim }] } };
+        });
+        mockQuery.mockResolvedValueOnce(noResultResponse);
+        const result = await call({ property: 'P356', value: '10.1234/dup', language: 'jp' });
+        expect(fetch).not.toHaveBeenCalled();
+        expect(result.structuredContent).toMatchObject({
+          match: { id: 'Q42', rank: 'normal' },
+          notice: 'The term-language check ran out of time. This code went unchecked: jp.',
+        });
+        expect(
+          result.content?.map((block) => ('text' in block ? block.text : '')).join('\n'),
+        ).toContain('The term-language check ran out of time. This code went unchecked: jp.');
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+
     it('withholds mul for a rejected code and retains exact labels, claimants, and graph notices', async () => {
       mockUnrecognizedTermLanguages.mockResolvedValue(['jp']);
       mockQuery.mockResolvedValueOnce({
@@ -1329,8 +1447,11 @@ describe('wikidataResolveExternalId', () => {
       const result = await call({ property: 'P356', value: '10.1234/dup', language: 'jp' });
       expect(result.structuredContent).toMatchObject({
         match: { id: 'Q42', label: 'Douglas Adams' },
-        notice: expect.stringContaining('unchecked'),
+        notice: "Wikidata's term-language list was unavailable. This code went unchecked: jp.",
       });
+      expect(
+        result.content?.map((block) => ('text' in block ? block.text : '')).join('\n'),
+      ).toContain("Wikidata's term-language list was unavailable. This code went unchecked: jp.");
     });
 
     it('also selects the mul label in the query', async () => {
@@ -1433,6 +1554,22 @@ describe('normalizeExternalId', () => {
     ['P957', '9780345391803'],
     ['P957', '0679720758 supplement'],
     ['P932', 'PMC7652289x'],
+    ['P932', 'pmc.ncbi.nlm.nih.gov/articles/PMC8371605//'],
+    ['P932', 'https://example.org/articles/PMC8371605/'],
+    ['P932', 'pmc.ncbi.nlm.nih.gov/articles/8371605/'],
+    ['P10283', 'https://example.org/A5035517966/'],
+    ['P10283', 'https://openalex.org/bad/A5035517966/'],
+    ['P10283', 'https://api.openalex.org/works/A5035517966/'],
+    ['P10283', 'explore.openalex.org/authors/w3112390984'],
+    ['P10283', 'https://openalex.org/A5035517966//'],
+    ['P213', '0000-0001 2124-4328'],
+    ['P213', 'https://isni.org/isni/0000000121244328/extra'],
+    ['P818', 'arxiv.org/abs/2002.11618.pdf'],
+    ['P818', 'arxiv.org/abs/pdf/0312314.pdf'],
+    ['P818', 'arxiv.org/pdf/2002.11618v0.pdf'],
+    ['P818', 'arxiv.org/pdf/2002.11618.pdf//'],
+    ['P818', 'arxiv.org/pdf/2002.11618v1.pdf/extra'],
+    ['P818', 'arxiv.org/pdf/2002.11618v1x.pdf'],
     ['P6782', 'https://example.org/042nb2s44'],
     ['P6782', 'https://ror.org/042nb2s44/extra'],
     ['P213', '0000 0001 2124 432'],
@@ -1448,6 +1585,26 @@ describe('normalizeExternalId', () => {
     ['P212', 'ISBN 9780345391803', ['ISBN 9780345391803', '978-0-345-39180-3', '9780345391803']],
     ['P957', '0679720758', ['0679720758', '0-679-72075-8']],
     ['P957', '195043303x', ['195043303x', '1-950433-03-X', '195043303X']],
+    ['P818', 'arXiv:hep-th/9901001v2', ['hep-th/9901001v2', 'hep-th/9901001']],
+    ['P818', 'https://arxiv.org/abs/math.GT/0309136v1', ['math.GT/0309136v1', 'math.GT/0309136']],
+    ['P818', 'math/0312314v1', ['math/0312314v1', 'math/0312314']],
+    ['P818', 'arxiv.org/pdf/math/0312314v1.pdf/', ['math/0312314v1', 'math/0312314']],
+    ['P818', '0704.0001v12/', ['0704.0001v12', '0704.0001']],
+    ['P818', '2002.11618v1', ['2002.11618v1', '2002.11618']],
+    ['P10283', 'https://openalex.org/A5035517966/', ['A5035517966', 'a5035517966']],
+    ['P10283', 'api.openalex.org/authors/a5035517966/', ['a5035517966', 'A5035517966']],
+    ['P10283', 'explore.openalex.org/works/W3112390984/', ['W3112390984', 'w3112390984']],
+    ['P10283', 'api.openalex.org/awards/G12345', ['G12345', 'g12345']],
+    ['P10283', 'api.openalex.org/concepts/C41008148', ['C41008148', 'c41008148']],
+    ['P10283', 'api.openalex.org/institutions/I1294671590', ['I1294671590', 'i1294671590']],
+    ['P10283', 'api.openalex.org/sources/S7407053449', ['S7407053449', 's7407053449']],
+    ['P10283', 'api.openalex.org/publishers/P4310320990', ['P4310320990', 'p4310320990']],
+    ['P10283', 'api.openalex.org/funders/F4320321001', ['F4320321001', 'f4320321001']],
+    ['P10283', 'api.openalex.org/TOPICS/t12618', ['t12618', 'T12618']],
+    ['P10283', 'api.openalex.org/people/A5035517966', ['A5035517966', 'a5035517966']],
+    ['P10283', 'api.openalex.org/journals/S7407053449', ['S7407053449', 's7407053449']],
+    ['P10283', 'api.openalex.org/sources/V7407053449', ['V7407053449', 'v7407053449']],
+    ['P10283', 'api.openalex.org/venues/V7407053449', ['V7407053449', 'v7407053449']],
   ])('adds exact lookup forms for %s %s', (property, value, variants) => {
     expect(normalizeExternalId(property, value)).toEqual(variants);
   });
@@ -1460,8 +1617,19 @@ describe('normalizeExternalId', () => {
     ['P213', '0000 0001 2124 432X', '000000012124432X'],
     ['P818', 'arXiv:2002.11618', '2002.11618'],
     ['P818', 'https://arxiv.org/abs/2002.11618', '2002.11618'],
-    ['P818', 'arXiv:hep-th/9901001v2', 'hep-th/9901001v2'],
-    ['P818', 'https://arxiv.org/abs/math.GT/0309136v1', 'math.GT/0309136v1'],
+    ['P818', 'arxiv.org/pdf/2002.11618.pdf', '2002.11618'],
+    ['P818', 'https://arxiv.org/pdf/2002.11618/', '2002.11618'],
+    ['P932', 'https://pmc.ncbi.nlm.nih.gov/articles/PMC8371605/', '8371605'],
+    ['P932', 'https://www.ncbi.nlm.nih.gov/pmc/articles/PMC8371605/', '8371605'],
+    ['P932', 'ncbi.nlm.nih.gov/pmc/articles/PMC8371605', '8371605'],
+    ['P932', 'europepmc.org/articles/PMC8371605', '8371605'],
+    ['P932', '8371605/', '8371605'],
+    ['P6782', '042NB2S44', '042nb2s44'],
+    ['P6782', 'https://ror.org/042nb2s44/', '042nb2s44'],
+    ['P213', '0000-0001-2124-4328', '0000000121244328'],
+    ['P213', 'https://isni.org/isni/0000000121244328/', '0000000121244328'],
+    ['P213', 'www.isni.org/isni/0000 0001 2124 432x', '000000012124432X'],
+    ['P213', 'isni-url.oclc.nl/isni/000000012124432x', '000000012124432X'],
   ])('normalizes %s display form %s', (property, value, expected) => {
     expect(normalizeExternalId(property, value)).toEqual([expected]);
     expect(normalizeExternalId(property, expected)).toEqual([expected]);
@@ -1639,6 +1807,18 @@ describe('normalizeExternalId timing', () => {
     ['P10283', 'a host, then one long line', (n: number) => `openalex.org/${longLine(n)}`, 80_000],
     [
       'P10283',
+      'an author path with breaks',
+      (n: number) => `openalex.org/authors/A${breaks(n)}x`,
+      80_000,
+    ],
+    [
+      'P10283',
+      'a collection path with a digit run',
+      (n: number) => `api.openalex.org/authors/A${digits(n)}/`,
+      320_000,
+    ],
+    [
+      'P10283',
       'a host, then an ID with a digit run',
       (n: number) => `https://openalex.org/A${digits(n)}`,
       320_000,
@@ -1658,6 +1838,15 @@ describe('normalizeExternalId timing', () => {
     ],
     ['P345', 'one long line', longLine, 80_000],
     ['P932', 'a numeric display form', (n: number) => `PMC${digits(n)}`, 320_000],
+    [
+      'P932',
+      'an article URL with trailing text',
+      (n: number) => `pmc.ncbi.nlm.nih.gov/articles/PMC${digits(n)}x`,
+      320_000,
+    ],
+    ['P213', 'an ISNI path', (n: number) => `isni.org/isni/${longLine(n)}`, 80_000],
+    ['P6782', 'a ROR path', (n: number) => `ror.org/${breaks(n)}x`, 80_000],
+    ['P818', 'a PDF path', (n: number) => `arxiv.org/pdf/math/0312314v${digits(n)}x.pdf`, 320_000],
     ['P818', 'a versioned ID', (n: number) => `arXiv:2002.11618v${digits(n)}`, 320_000],
     ['P818', 'an unrecognized archive', (n: number) => `arXiv:${'a'.repeat(n)}`, 80_000],
     ['P818', 'an invalid label and one long line', (n: number) => `arXiv:${longLine(n)}`, 80_000],

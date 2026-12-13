@@ -27,7 +27,8 @@ import {
   resolveLangValue,
 } from '@/services/wikidata/wikidata-rest-service.js';
 
-const FIELD_ENUM = z.enum(['labels', 'descriptions', 'aliases', 'statements', 'sitelinks']);
+const TERM_FIELDS = ['labels', 'descriptions', 'aliases'] as const;
+const FIELD_ENUM = z.enum([...TERM_FIELDS, 'statements', 'sitelinks']);
 
 /**
  * How to retrieve a category whose own size exceeds the budget, which `fields` therefore
@@ -236,9 +237,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
     unrecognizedLanguages: z
       .array(z.string())
       .optional()
-      .describe(
-        'Requested term-language codes Wikidata rejected before applying the multilingual fallback.',
-      ),
+      .describe('Requested codes Wikidata does not recognize as term languages.'),
     sections: z
       .array(
         OUTLINE_VARIANT.shape.sections.element.describe(
@@ -284,6 +283,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
   ],
 
   async handler(input, ctx) {
+    const startedAtMs = performance.now();
     const id = normalizeId(input.id);
 
     if (!isQId(id) && !isPId(id)) {
@@ -313,27 +313,27 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
 
     const requestedFields = new Set(fields ?? FIELD_ENUM.options);
 
-    const termMaps = [
-      requestedFields.has('labels') ? entity.labels : undefined,
-      requestedFields.has('descriptions') ? entity.descriptions : undefined,
-      requestedFields.has('aliases') ? entity.aliases : undefined,
-    ];
-    const fallbackLanguages = (input.languages ?? []).filter((language) =>
-      termMaps.some((map) => map?.mul !== undefined && map[language] === undefined),
+    const termFields = TERM_FIELDS.filter((field) => requestedFields.has(field));
+    const missingLanguages = (input.languages ?? []).filter((language) =>
+      termFields.some((field) => entity[field]?.[language] === undefined),
     );
-    const unrecognized = fallbackLanguages.length
-      ? await svc.unrecognizedTermLanguages(fallbackLanguages, ctx.signal)
+    const check = missingLanguages.length
+      ? await svc.unrecognizedTermLanguages(missingLanguages, ctx.signal, startedAtMs)
       : [];
+    const unrecognized = check === 'expired' ? undefined : check;
     if (!unrecognized) {
-      ctx.enrich.notice(
-        `Wikidata's term-language list was unavailable. These codes went unchecked: ${fallbackLanguages.join(', ')}.`,
-      );
+      const reason =
+        check === 'expired'
+          ? 'The term-language check ran out of time.'
+          : "Wikidata's term-language list was unavailable.";
+      ctx.enrich.notice(`${reason} These codes went unchecked: ${missingLanguages.join(', ')}.`);
     } else if (unrecognized.length > 0) {
       ctx.enrich.notice(
         `Wikidata did not recognize these term-language codes: ${unrecognized.join(', ')}. Use codes such as en or ja.`,
       );
     }
 
+    const rejected = new Set(unrecognized);
     /**
      * Narrows a language-keyed map to the requested languages, resolving each one through the
      * entity's `mul` (multilingual) entry when it has no label in that exact language. The
@@ -346,7 +346,7 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
       if (!input.languages?.length) return map;
       const filtered: Record<string, T> = Object.create(null);
       for (const lang of input.languages) {
-        const value = unrecognized?.includes(lang) ? map[lang] : resolveLangValue(map, lang);
+        const value = rejected.has(lang) ? map[lang] : resolveLangValue(map, lang);
         if (value !== undefined) filtered[lang] = value;
       }
       return Object.keys(filtered).length ? filtered : undefined;
@@ -371,17 +371,9 @@ export const wikidataGetEntity = tool('wikidata_get_entity', {
      */
     const categories: Record<string, unknown> = {};
 
-    if (requestedFields.has('labels')) {
-      const labels = filterLangs(entity.labels);
-      if (labels) categories.labels = labels;
-    }
-    if (requestedFields.has('descriptions')) {
-      const descriptions = filterLangs(entity.descriptions);
-      if (descriptions) categories.descriptions = descriptions;
-    }
-    if (requestedFields.has('aliases')) {
-      const aliases = filterLangs(entity.aliases);
-      if (aliases) categories.aliases = aliases;
+    for (const field of termFields) {
+      const terms = filterLangs<string | string[]>(entity[field]);
+      if (terms) categories[field] = terms;
     }
     if (requestedFields.has('statements') && entity.statements) {
       categories.statements = entity.statements;
