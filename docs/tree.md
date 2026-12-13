@@ -1,6 +1,6 @@
 # wikidata-mcp-server - Directory Structure
 
-Generated on: 2026-11-22 01:06:29
+Generated on: 2026-12-13 20:48:31
 
 ```text
 wikidata-mcp-server/
@@ -225,6 +225,7 @@ wikidata-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
