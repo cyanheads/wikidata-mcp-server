@@ -11,14 +11,14 @@
 | `wikidata_get_labels` | Resolve one or more QIDs/PIDs to their human-readable labels and descriptions in specified languages. Lightweight — no claim data. | `ids` (array), `languages` | `readOnlyHint: true` |
 | `wikidata_get_statements` | Get specific property claims for an entity, with qualifier and reference detail. Resolves item QIDs, quantity units, and every P-ID to labels inline; pages each property's statements and can keep only best-rank ones. | `id`, `properties` (P-ID array), `language`, `rank` (all/best), `limit`, `offset` | `readOnlyHint: true` |
 | `wikidata_get_sitelinks` | Get Wikipedia and other Wikimedia project URLs for an entity, optionally filtered to specific wiki codes. | `id`, `sites` (optional filter array), `wikis_only` | `readOnlyHint: true` |
-| `wikidata_sparql_query` | Execute a SPARQL SELECT query against the Wikidata Query Service. Full graph query power for complex traversals, aggregations, and multi-hop joins. | `query` (SPARQL string), `language` (label language), `timeout` | `readOnlyHint: true` |
+| `wikidata_sparql_query` | Run a SPARQL SELECT on the main or scholarly-article graph for traversals, aggregations and joins. | `query`, `graph`, `language` (label language), `timeout` | `readOnlyHint: true` |
 | `wikidata_resolve_external_id` | Look up a Wikidata entity by an external identifier — DOI, PubMed ID, ORCID, OpenAlex ID, etc. Returns the QID and core labels/description. | `property` (P-ID), `value` (external ID string), `language` | `readOnlyHint: true` |
 
 ### Resources
 
 | URI Template | Description | Pagination |
 |:-------------|:------------|:-----------|
-| `wikidata://entity/{id}` | Wikidata entity by QID or PID — labels, English description, instance-of, image, Wikipedia link, and the number of properties with statements, as compact markdown. | No |
+| `wikidata://entity/{id}` | Wikidata entity by QID or PID — labels, English description, best-rank instance-of and image claims, Wikipedia link, and the number of properties with statements, as compact markdown. | No |
 
 ### Prompts
 
@@ -56,7 +56,7 @@ Read-only. No auth required.
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
 | `WikidataRestService` | Wikidata REST API (`wikidata.org/w/rest.php/wikibase/v1/`) | `wikidata_search_entities`, `wikidata_get_entity`, `wikidata_get_labels`, `wikidata_get_statements`, `wikidata_get_sitelinks`, `wikidata_resolve_external_id` |
-| `WikidataSparqlService` | Wikidata Query Service: the main graph (`query.wikidata.org/sparql`) and the scholarly-article graph (`query-scholarly.wikidata.org/sparql`) | `wikidata_sparql_query` (main graph; scholarly articles through `SERVICE wdsubgraph:scholarly_articles`), `wikidata_resolve_external_id` (both graphs) |
+| `WikidataSparqlService` | Wikidata Query Service: the main graph (`query.wikidata.org/sparql`) and the scholarly-article graph (`query-scholarly.wikidata.org/sparql`) | `wikidata_sparql_query` (one graph per request, with optional federation), `wikidata_resolve_external_id` (both graphs) |
 
 Both services are stateless HTTP clients with retry and timeout handling. No shared mutable state between calls.
 
@@ -101,7 +101,7 @@ Each step is independently testable.
 | Property (P-ID) | search, get, get-labels, get-statements | REST `/v1/search/properties`, `/v1/entities/properties/{id}`, `/v1/entities/properties/{id}/statements`. **Must use the properties endpoint — the items endpoint returns HTTP 400 for P-IDs.** |
 | Statement | get by property filter | REST `/v1/entities/items/{id}/statements?property={P-id}` |
 | Sitelink | get, filter by site | REST `/v1/entities/items/{id}/sitelinks`, `/v1/entities/items/{id}/sitelinks/{site_id}` |
-| Graph query | arbitrary SPARQL | SPARQL `https://query.wikidata.org/sparql` POST |
+| Graph query | SPARQL SELECT | POST to `https://query.wikidata.org/sparql` or `https://query-scholarly.wikidata.org/sparql` |
 | External ID | resolve to QID | SPARQL (no REST batch-by-external-id endpoint exists) |
 
 ### Entity Data Model
@@ -186,7 +186,7 @@ Uses SPARQL because the REST API has no "get entity by external ID value" endpoi
 
 The text table uses WDQS prefixes for statement, value and reference IRIs when the shortened term expands to the same IRI. Other IRIs keep their full spelling. Structured bindings retain the original IRIs.
 
-Raw SPARQL forwarded to the endpoint; the result is read at most 4,000 rows deep and 8 MiB in body size (see the tool design). Hard 60s server timeout; the client timeout defaults to 30s and is capped at `WIKIDATA_SPARQL_TIMEOUT_MS` (at most 55s) so the error is from our side, and it is one deadline across retries and backoff. Error responses are Java stack traces from Blazegraph — the service layer must parse/strip these down to the meaningful error line. A 400 or 422 HTML page comes from a proxy in front of the Query Service, not a report on the query: it is ServiceUnavailable, named by its `<title>`, never its markup.
+The service sends the prepared query to the selected endpoint. It reads at most 4,001 bindings to detect overflow and enforces an 8 MiB body limit. Hard 60s server timeout; the client timeout defaults to 30s and is capped at `WIKIDATA_SPARQL_TIMEOUT_MS` (at most 55s) so the error is from our side, and it is one deadline across retries and backoff. Error responses are Java stack traces from Blazegraph — the service layer must parse/strip these down to the meaningful error line. A 400 or 422 HTML page comes from a proxy in front of the Query Service, not a report on the query: it is ServiceUnavailable, named by its `<title>`, never its markup.
 
 ---
 
@@ -208,6 +208,7 @@ Raw SPARQL forwarded to the endpoint; the result is read at most 4,000 rows deep
 **Enrichment:** `effectiveQuery`, `searchType`, `language`, `shown`, `cap` (always); `truncated` (the page filled its limit); `nextOffset` (`offset + limit`, on every page with results while it stays below 10,000 — it marks where to continue, not that more exist, since a short page can still be followed by more); `notice` (every applicable case in one: no matches, results that ended before the offset, a full page, the 10,000-result window, a clamped `limit`).
 
 **Errors:**
+- `blank_query` (`ValidationError`) rejects a whitespace-only query before search. A nonblank query keeps its surrounding spaces.
 - `invalid_search_parameter` (`ValidationError`): the search endpoint answered 400 — in practice a language it does not search in, such as `mul`. The message names the refused parameter and the value sent (from the endpoint's `context.parameter`), never the upstream URL; the recovery hint suggests a supported code such as `en`. Other upstream statuses keep their default classification.
 
 **Annotations:** `readOnlyHint: true`, `openWorldHint: true`
@@ -255,6 +256,8 @@ Both checks go through `sizeOf`, the same serialization and UTF-8 byte count the
 - `languages: array<string>` — up to 50 Wikidata language codes; default `['en']`, which `[]` also gets. Shared language-code schema; blank entries are dropped.
 
 **Output:** `{ entities, redirects?, found, notFound, invalid?, deferredIds?, languages, unrecognizedLanguages? }`. Each found ID maps to labels and descriptions keyed by the requested languages. `languages` echoes the normalized selection. `unrecognizedLanguages` lists codes rejected by Wikidata, once in request order. If all are rejected, found entities have empty term maps. `invalid` lists malformed IDs. `deferredIds` holds distinct IDs past the first 500 in input order for a follow-up call.
+
+`content[]` groups terms under the requested ID. It lists the returned codes in request order, including on single-language calls. A code identifies the requested key and may carry fallback text. A description without a label gets `no label`. An entity with no terms keeps its heading.
 
 `entities` and `found` refer to distinct requested IDs after normalization. When MediaWiki reports a redirect on a found entry, `redirects` maps the requested ID to its target without a second lookup. A request for `Q13154182` and `Q294` returns both keys, `found: 2` and `redirects: { "Q13154182": "Q294" }`. Requesting only the source returns the same mapping and just the source entry. The map is omitted when no entry redirects.
 
@@ -331,6 +334,7 @@ A well-formed but unassigned P-ID (`P9999999`) is not an error — it returns an
 **Output:** `id`, `count`, and `sitelinks` keyed by site code with `title`, optional `url`, and optional `badges`. `notFound` names requested codes missing from the item before the edition filter. `message` explains missing selections or why no links remain.
 
 **Errors:**
+- `blank_site` (`ValidationError`) rejects the request before fetching if any entry in `sites` is blank. Dropping the entry could broaden the selection to every site.
 - `entity_not_found` (`NotFound`): no item at this QID — HTTP 404 (unassigned) or HTTP 400 (out of range); the sitelinks endpoint returns the same status pair as the items endpoint
 - `not_an_item` (`ValidationError`): a P-ID was supplied — only items (Q-IDs) have sitelinks
 
@@ -340,12 +344,13 @@ A well-formed but unassigned P-ID (`P9999999`) is not an error — it returns an
 
 ### `wikidata_sparql_query`
 
-**Purpose:** Execute an arbitrary SPARQL query against the Wikidata Query Service. Full graph traversal — multi-hop joins, aggregations, subqueries, federated queries. Use for anything beyond single-entity lookups: "all Nobel Prize winners in Chemistry since 2000", "co-authors of an author", "all cities in a country with population > 1M".
+**Purpose:** Run a SPARQL SELECT for multi-hop joins, aggregations, subqueries and federation, such as finding an author’s co-authors.
 
-The tool handles Wikidata's auto-label SERVICE boilerplate automatically when the query references a `?…Label`, `?…Description`, or `?…AltLabel` variable (`$` sigil too) — the caller doesn't need to include `SERVICE wikibase:label { bd:serviceParam wikibase:language "en" }` manually. A query with no such variable, or one that declares its own label SERVICE, is sent without injection.
+The tool adds `SERVICE wikibase:label` when the query references a `?…Label`, `?…Description` or `?…AltLabel` variable (either `?` or `$`) and supplies no label service of its own. Text inside comments and string literals cannot trigger or suppress injection. A comment can separate `SERVICE` from the service name.
 
 **Input schema:**
-- `query: string` — SPARQL SELECT query. Any other form is rejected before the upstream call (`not_select_query`). The `wikibase:` prefixes are auto-populated.
+- `query: string` — SPARQL SELECT. The same prologue scan identifies the query form and the prefixes the caller declared. `BASE` and `PREFIX` can share a line. The server prepends missing standard prefixes as whole lines so it can map errors back to the original text.
+- `graph: "main" | "scholarly"` — defaults to `main`. Selects the endpoint without adding a second request.
 - `language: string` — language for the injected `wikibase:label` SERVICE, default `'en'`: one code, or a comma-separated fallback list tried in order (`fr, en` is sent as `fr,en`). The injected list ends in `mul` unless it already names it, since the SERVICE does not fall back to multilingual labels on its own. Shared language-code schema.
 - `timeout: number` — client-side timeout in seconds, 1–55, default `30`. Capped at 55 (server hard limit is 60s). One deadline spans retries and backoff.
 
@@ -355,7 +360,9 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 
 **Row ceiling:** each call returns at most 4,000 rows. The service reads the result one binding at a time and, on reaching a 4,001st, aborts the request: the first 4,000 rows come back with `truncated: true`, `shown`, `cap`, and a `notice` naming the re-call — narrow the `WHERE` clause or aggregate in the query, or, for a result not much larger than the ceiling, page with `ORDER BY` over variables that make each row unique plus `LIMIT` (at most 4,000) and `OFFSET`. A query's own `LIMIT`/`OFFSET` is the page; no `LIMIT` is injected. `totalCount` is absent on a capped result, since the rows past the ceiling were never read. With `WIKIDATA_CLAMP_LIMITS=false` a result past the ceiling is rejected as a validation error naming 4,000 rather than served capped. Separately, a result body past 8 MiB fails as `result_too_large`, whatever its row count. A result at or under the ceiling is returned whole on both surfaces.
 
-**Scholarly-article graph:** scholarly articles and every triple they own (DOI, PMID, authorship) live in a graph separate from the main one, reachable only inside `SERVICE wdsubgraph:scholarly_articles { … }` (`wdsubgraph:` is predeclared). The injected label SERVICE runs on the main graph, so an article's label is read inside that block with `BIND(?paperLabel AS ?paperLabel)` and a label SERVICE there — without the `BIND` the label comes back unbound. A query that writes its own label SERVICE gets none injected, so a query that also wants main-graph labels adds a top-level one. The description, the empty-result notice, and the `parse_error` recovery hint all point at this block.
+**Scholarly articles.** Use `graph: "scholarly"` to query article triples (including DOI, PMID and authorship) directly. The injected label service runs on the selected graph. For author or journal labels missing there, use `wikidata_get_labels` or join the main graph with `SERVICE wdsubgraph:wikidata_main`.
+
+From `main`, put article patterns inside `SERVICE wdsubgraph:scholarly_articles { … }` (`wdsubgraph:` is predeclared). To project the title from an inner label service, include `BIND(?paperLabel AS ?paperLabel)` inside that block. Without it the variable can remain unbound. Add a top-level label service for main-graph labels as well, since any explicit label service suppresses injection.
 
 **`content[]` cells** are Turtle-style: a URI as a prefixed name (`wd:`, `wdt:`, `p:`, `ps:`, `pq:`) or `<…>`, a literal quoted with its `@lang` or `^^datatype` (`"1952-03-11T00:00:00Z"^^xsd:dateTime`), a blank node as `_:id`. `|`, CR, and LF are escaped so a value cannot split a cell or add a row; `structuredContent` keeps every value verbatim.
 
@@ -363,7 +370,7 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 - `not_select_query` (`ValidationError`): the query is not a SELECT — ASK, CONSTRUCT, DESCRIBE, an update form, a comment-only query, or plain text. A handler pre-flight skips whitespace, a BOM, `#` comments, and `BASE`/`PREFIX` declarations (IRIs consumed whole), then requires `SELECT` case-insensitively; no upstream request is made. The recovery hint routes keyword lookups to `wikidata_search_entities`. A prologue the check cannot read (a `PREFIX` missing its colon or IRI) goes upstream as a syntax error.
 - `parse_error` (`ValidationError`): SPARQL syntax error — the cause line stripped from the Blazegraph stack trace, with its `line N, column M` mapped back to the caller's query (the injected prefix lines and label SERVICE are subtracted out), in both the message and `data.cause`
 - `timeout` (`Timeout`, retryable): query exceeded the time limit — simplify or add LIMIT. A 200 response whose body ends in the Query Service's timeout trailer is this error, never partial rows.
-- `throttled` (`RateLimited`, retryable): the Query Service allows each client (user agent and IP) 60 seconds of query processing time per 60 seconds and each IP at most 5 parallel queries — retry after the `Retry-After` header value
+- `throttled` (`RateLimited`, retryable) — Follow `Retry-After` when present. Otherwise wait 30–60 seconds before retrying. The Query Service allows each client (user agent and IP) 60 seconds of query processing per 60 seconds and each IP at most 5 parallel queries.
 - `result_too_large` (`ValidationError`): the result body is larger than the 8 MiB one call reads — lower the `LIMIT`, project fewer variables, or aggregate
 
 **Annotations:** `readOnlyHint: true`, `openWorldHint: true`
@@ -384,6 +391,7 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 **Output:** `{ match, property, value, unavailableGraphs?, multipleMatches?, unrecognizedLanguages?, notice? }`. `match` is `{ id, label, description, url, rank }` — QID, display name, description, Wikidata entity page URL, and the rank of the statement the entity holds the identifier through (`deprecated` usually means a retired or mistaken ID) — or `null` when no match found (not an error — clean absence signal). A null match is not proof of absence: the Query Service lags the live wiki, so it can mean "not yet indexed", and a graph named in `unavailableGraphs` was not searched. The `match` field's description says so, since that ambiguity decides whether a caller retries. `multipleMatches` (`{ id, label, rank }`, at most 5) is present, with `match` null, when more than one entity claims the identifier at the same rank tier; a `notice` says when more than 5 claim it. `unavailableGraphs` (`wikidata_main`, `scholarly_articles`) names a graph that did not answer; the result then covers the other graph only.
 
 **Errors:**
+- `blank_value` (`ValidationError`) rejects a blank or normalized-empty identifier before the property check or graph queries.
 - `invalid_property` (`ValidationError`): `property` does not normalize to a P-ID. A pure format check, run before any upstream call.
 - `not_external_id_property` (`ValidationError`): the P-ID does not exist on Wikidata, or it exists but its `data_type` is not `external-id` (e.g. `P31`, an item-valued property). One reason covers both — the caller's fix is the same either way, supply a different property.
 
@@ -399,15 +407,15 @@ The tool handles Wikidata's auto-label SERVICE boilerplate automatically when th
 - **Surrounding whitespace:** trimmed for every property, before the strip and again after it (a `doi: ` label leaves a space). Without a trim ahead of the switch a padded DOI or IMDb ID reaches the SPARQL literal intact and answers a confident `match: null` for an identifier that resolves. The trim precedes the strip because the resolver patterns are `^`-anchored — a padded URL would not match, and the prefix would survive into the query.
 - **Resolver prefixes:** stripped in any case, with `https://`, `http://`, or no scheme, per property: `doi.org/`, `dx.doi.org/`, `www.doi.org/`, and `doi:` for P356; `pubmed.ncbi.nlm.nih.gov/`, `www.ncbi.nlm.nih.gov/pubmed/`, and `PMID:` for P698; `orcid.org/`, `www.orcid.org/`, and `orcid:` for P496; `openalex.org/`, `explore.openalex.org/` and `api.openalex.org/` with an optional entity path for P10283; the title, name, company, and event pages of `imdb.com`, `www.imdb.com`, and `m.imdb.com` for P345. DOIs and PMIDs are routinely copy-pasted or API-returned in resolver-URL form. Ordering is load-bearing: ORCID's reformat is gated on a length-16 check that URL text always defeats, so stripping after the per-property step would leave a URL-prefixed *unhyphenated* ORCID silently unformatted.
 - **ISBN-10 (P957) and ISBN-13 (P212):** Retain the trimmed input first. For a valid ISBN of the selected scheme, try deduplicated hyphenated and compact forms, including when input has an ISBN label.
-- **DOI (P356):** Stored uppercase (e.g., `10.1038/NATURE01234`); the value is uppercased. A trailing slash is kept, since a DOI suffix can legitimately end in one.
+- **DOI (P356)** uses the uppercase identifier, including any trailing slash. A resolver URL can encode characters such as `/` as `%2F`. Try the literal spelling first because `%` can belong to the DOI, then a distinct spelling decoded once and uppercased. Malformed escapes leave the literal intact.
 - **PubMed ID (P698):** Stored as plain integer string; a trailing slash is dropped.
 - **ORCID (P496):** Stored with hyphens in the `0000-0000-0000-000X` format, check character uppercase: the value is regrouped with hyphens and the `X` uppercased; a trailing slash is dropped.
 - **OpenAlex ID (P10283):** Stored with the entity letter in either case (`A5035517966`, `a5041957172`), and an ID resolves only in the case it is stored in, so the value is tried as given and then with the letter's case flipped.
 - **IMDb ID (P345):** Stored lowercase; the page path after the ID is dropped, except that a character page (`tt…/characters/nm…`) is kept whole. A numbered ceremony (`ev…/<year>/<n>`) is stored with its number only for a year that held two, so it is tried as given and then without the number.
 - **PMCID (P932)** accepts digits, a `PMC` prefix or an article URL from `pmc.ncbi.nlm.nih.gov`, `ncbi.nlm.nih.gov/pmc` or Europe PMC. The stored value is the number.
 - **ROR (P6782)** lowercases the ID, whether bare or in a `ror.org` URL.
-- **ISNI (P213)** accepts compact, spaced and hyphenated IDs and `/isni/` URLs from ISNI and OCLC. The stored value has no separators and an uppercase check letter.
-- **arXiv (P818)** accepts modern and legacy IDs, `arXiv:` labels, abstract URLs and PDF URLs with or without `.pdf`. One `VALUES` clause per graph searches the versioned ID first and the base ID second. Dropping the version would miss claims stored only as a specific revision, such as `math/0312314v1`.
+- **ISNI (P213)** accepts compact, spaced and hyphenated IDs, `ISNI` and `ISNI:` labels and `/isni/` URLs from ISNI and OCLC. The stored value has no separators and an uppercase check letter.
+- **arXiv (P818)** accepts modern and legacy IDs, `arXiv:` labels, abstract, HTML and PDF URLs with an optional `www.` host prefix, and the optional `.pdf` suffix on PDF links. Normalize the archive and revision marker to lowercase and retain the subject class. A single `VALUES` clause per graph lists versioned spellings before base IDs. Within each group, try the supplied class before its classless form. This preserves revision-specific claims such as `math/0312314v1` while matching `math.RT/0309136v1` against `math/0309136`.
 
 OpenAlex, PMCID, ROR, ISNI and arXiv identifiers accept one trailing slash. A slash at the end of a DOI remains part of its suffix.
 
@@ -421,7 +429,7 @@ For other properties the trimmed value goes to the lookup as supplied. When an i
 
 **URI:** `wikidata://entity/{id}` where `{id}` is a Q-ID (e.g., `Q76`) or P-ID.
 
-**Content:** The entity's English label and description, the number of languages it has a label in with a sample of five, and a summary of the most common properties — instance-of (P31), image (P18), any Wikipedia URL (enwiki sitelink), and the number of properties with statements. Formatted as a compact markdown summary suitable for injection as context.
+**Content:** A compact Markdown summary with English label and description, label language count and sample of five, English Wikipedia link and number of properties with statements. Apply the same `rank: "best"` selection as `wikidata_get_statements` to P31 and P18 independently, then show up to three instance-of claims and one image in upstream order. Omit a property with no eligible statements. Distinguish `unknown value` (`somevalue`) from `no value` (`novalue`).
 
 `resources/read` returns `invalid_id` (`-32007`) for malformed IDs and `entity_not_found` (`-32001`) for unassigned or out-of-range IDs. The JSON-RPC error carries `data.id`, `data.reason` and `data.recovery.hint`. Other upstream errors retain their original classification.
 
@@ -461,7 +469,7 @@ Supports up to 50 IDs per call (`wikidata_get_labels` sends up to ten such calls
 
 ### SPARQL Endpoint
 
-- Endpoints: `https://query.wikidata.org/sparql` (main graph) and `https://query-scholarly.wikidata.org/sparql` (scholarly-article graph, searched by `wikidata_resolve_external_id`; `wikidata_sparql_query` reaches it through `SERVICE wdsubgraph:scholarly_articles`)
+- Endpoints: `https://query.wikidata.org/sparql` (main) and `https://query-scholarly.wikidata.org/sparql` (scholarly articles). `wikidata_sparql_query` selects one with `graph`. `wikidata_resolve_external_id` searches both.
 - Method: POST (preferred — avoids URL length limits, bypasses 5-minute CDN cache)
 - Accept: `application/sparql-results+json`
 - Hard timeout: **60 seconds** per query

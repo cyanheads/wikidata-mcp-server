@@ -197,7 +197,9 @@ src/
   services/
     wikidata/
       wikidata-rest-service.ts          # REST API v1 and MediaWiki batch labels
-      wikidata-sparql-service.ts        # Query Service client and prefix injection
+      best-rank.ts                      # Preferred or normal statements for one property
+      sparql-prologue.ts                # Query form and declared prefixes
+      wikidata-sparql-service.ts        # Main and scholarly graph requests and prefix injection
       sparql-results-scanner.ts         # Incremental SPARQL JSON reader: row ceiling, timeout trailer
       types.ts                          # Domain types
   mcp-server/
@@ -205,6 +207,7 @@ src/
       *.tool.ts                          # Seven Wikidata tool definitions
     tools/count-limit.ts                 # Per-call caps: clamp with a notice, or reject (WIKIDATA_CLAMP_LIMITS)
     tools/language-code.ts               # Shared language/languages input schemas
+    tools/normalize-external-id.ts       # Ordered lookup forms for each external-ID property
     tools/statement-format.ts            # Shared markdown rendering of normalized statements
     tools/upstream-unavailable.ts        # Whether a failed upstream request is one a tool degrades past
     tools/utf8-bytes.ts                  # UTF-8 byte length, the unit of every response budget

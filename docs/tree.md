@@ -1,6 +1,6 @@
 # wikidata-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 20:48:31
+Generated on: 2026-12-20 22:02:14
 
 ```text
 wikidata-mcp-server/
@@ -165,11 +165,14 @@ wikidata-mcp-server/
 │   │       │   └── sparql-query.tool.ts
 │   │       ├── count-limit.ts
 │   │       ├── language-code.ts
+│   │       ├── normalize-external-id.ts
 │   │       ├── statement-format.ts
 │   │       ├── upstream-unavailable.ts
 │   │       └── utf8-bytes.ts
 │   ├── services/
 │   │   └── wikidata/
+│   │       ├── best-rank.ts
+│   │       ├── sparql-prologue.ts
 │   │       ├── sparql-results-scanner.ts
 │   │       ├── types.ts
 │   │       ├── wikidata-rest-service.ts

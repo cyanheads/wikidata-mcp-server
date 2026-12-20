@@ -4,7 +4,7 @@ description: Use wikidata_* tools to identify entities, verify qualified claims,
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -42,7 +42,7 @@ If the entity fetch outlines statements, switch to `wikidata_get_statements`. Us
 
 ### Join an external record to Wikidata and Wikipedia
 
-Start with the identifier in the source record and resolve it with `wikidata_resolve_external_id`. The tool echoes the first form searched. It normalizes recognized forms for DOI, PubMed, ORCID, OpenAlex, IMDb, PMCID, ROR, ISNI, arXiv, ISBN-10 (P957), and ISBN-13 (P212). For ISBNs, the supplied spelling takes priority over other spellings of the same ISBN. For arXiv, keep the version suffix. The resolver prefers an exact version but can match the base ID, so check P818 on the returned item before attributing a finding to a specific revision. For schemes outside this list, supply the stored form. The tool trims surrounding whitespace. The lookup searches both the main and scholarly-article graphs. On ambiguity, compare candidate entities against the source record. On success, retrieve the needed statements or use `wikidata_get_sitelinks` for article URLs. No sitelink means no link was returned for that item and selection, not that Wikipedia has no relevant article.
+Start with the identifier in the source record and resolve it with `wikidata_resolve_external_id`. The tool echoes the first form searched. For a DOI URL containing `%2F`, the literal spelling takes precedence over the decoded one. You can also pass a labeled ISNI or an arXiv abstract, PDF or HTML link. It normalizes recognized forms for DOI, PubMed, ORCID, OpenAlex, IMDb, PMCID, ROR, ISNI, arXiv, ISBN-10 (P957), and ISBN-13 (P212). For ISBNs, the supplied spelling takes priority over other spellings of the same ISBN. For arXiv, keep the version suffix. The resolver prefers an exact version but can match the base ID or a legacy spelling without its subject class, so check P818 on the returned item before attributing a finding to a specific revision. For schemes outside this list, supply the stored form. The tool trims surrounding whitespace. The lookup searches both the main and scholarly-article graphs. On ambiguity, compare candidate entities against the source record. On success, retrieve the needed statements or use `wikidata_get_sitelinks` for article URLs. No sitelink means no link was returned for that item and selection, not that Wikipedia has no relevant article.
 
 ### Query relationships or aggregate a set
 
@@ -50,7 +50,7 @@ Resolve the query's subjects, classes, and unfamiliar predicates before writing 
 
 Keep queries selective. On timeout, narrow graph patterns or simplify traversal rather than repeatedly increasing the wait. On throttling, follow the returned recovery guidance and reduce concurrent queries. For multiple pages, use stable ordering and retain the same query conditions; changing live data can still move rows between pages. Use aggregation when the user needs counts rather than individual records.
 
-Scholarly articles and their triples (DOI, PMID, authorship) sit in a separate graph, reachable only inside `SERVICE wdsubgraph:scholarly_articles { … }`; the [SPARQL patterns](references/sparql-patterns.md) show the query and how to read an article's label. For a single DOI or PMID, `wikidata_resolve_external_id` is the shorter route.
+For scholarly articles, use `graph: "scholarly"` to query papers, identifiers and authorship directly. An author or journal may come back as a bare ID. Use `wikidata_get_labels` for display names. For joins from the default `main` graph, use `SERVICE wdsubgraph:scholarly_articles { … }`. The [SPARQL patterns](references/sparql-patterns.md#scholarly-articles) show where to request labels on each route. For one DOI or PMID, use `wikidata_resolve_external_id`.
 
 Read each SPARQL binding's type and value; a URI, language-tagged literal, and typed literal are different kinds of result. Pass entity URIs from results straight to `wikidata_get_labels` for unresolved display names; it takes them as returned. Keep the IDs even when labels are available.
 

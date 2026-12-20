@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/wikidata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/wikidata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/wikidata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/wikidata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/wikidata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/wikidata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -40,14 +40,14 @@ Wikidata's knowledge graph. Search and fetch entities, traverse the graph with S
 | `wikidata_get_labels` | Batch-resolve up to 500 QIDs or PIDs per call to human-readable labels and descriptions |
 | `wikidata_get_statements` | Fetch property claims for an entity with qualifier detail, per-property paging, a best-rank filter, and QID and PID label resolution |
 | `wikidata_get_sitelinks` | Fetch Wikipedia and Wikimedia project article URLs for a Wikidata item |
-| `wikidata_sparql_query` | Execute a SPARQL SELECT query against the Wikidata Query Service |
+| `wikidata_sparql_query` | Run a SPARQL SELECT query on the main or scholarly-article graph |
 | `wikidata_resolve_external_id` | Look up a Wikidata entity by an external identifier (DOI, PubMed ID, ORCID, OpenAlex ID, etc.) |
 
 ### Resources
 
 | Resource | Description |
 |:---|:---|
-| `wikidata://entity/{id}` | Compact markdown summary of a Wikidata entity — labels, English description, instance-of, Wikipedia link, image, and the number of properties with statements |
+| `wikidata://entity/{id}` | Compact Markdown summary with labels, English description, best-rank instance-of and image claims, Wikipedia link and property count |
 
 All resource data is also reachable via tools.
 
@@ -57,7 +57,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 
 ### `wikidata_search_entities` <sub>tool</sub>
 
-- Searches labels, aliases, and descriptions; `type="item"` for people, places, and works, `type="property"` for P-IDs
+- Searches labels, aliases and descriptions. Supply a nonblank `query` and use `type="item"` for people, places and works or `type="property"` for P-IDs.
 - Takes a Wikidata language code (`en`, `de`, `pt-br`; case-insensitive); `limit` defaults to 10 and serves up to 500 per page
 - The endpoint returns no total: page by sending each page's `nextOffset` as `offset` (0–9,999) until a page returns no results or no `nextOffset`; only the first 10,000 results are reachable
 - Each hit identifies the matched label or alias and its language. When Wikidata supplies the matched text, `match.text` preserves it.
@@ -81,6 +81,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 - Reports a `found` count and `notFound` IDs for partial results; malformed entries come back in `invalid` and fail the call (`invalid_ids`) only when no valid ID remains
 - `entities` stays keyed by the requested IDs. When an ID redirects, `redirects` maps it to the target. Requesting both `Q13154182` and `Q294` returns both entries, `found: 2` and `redirects: { "Q13154182": "Q294" }`.
 - `unrecognizedLanguages` names requested codes that Wikidata rejected. Recognized languages still return their labels and descriptions.
+- Text groups terms by ID and lists requested languages first, in order. Wikidata can return fallback text under a requested language code. A description without a label appears as `no label — <description>`.
 
 ---
 
@@ -98,7 +99,7 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 
 ### `wikidata_get_sitelinks` <sub>tool</sub>
 
-- Maps site codes (e.g. `enwiki`) to article titles and URLs; `sites` filters to specific codes
+- Maps site codes such as `enwiki` to article titles and available URLs. Omit `sites` or send `[]` for all sites. A blank entry fails the request even when other codes are valid.
 - `wikis_only=true` keeps Wikipedia language editions, including Simple English. It excludes Abstract Wikipedia and sister projects such as Commons and Wikispecies. `notFound` lists requested site codes the item lacks before the edition filter runs.
 - Q-IDs only; P-IDs are not supported
 
@@ -107,8 +108,9 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 ### `wikidata_sparql_query` <sub>tool</sub>
 
 - Runs SELECT queries against the Wikidata Query Service (Blazegraph); ASK, CONSTRUCT, DESCRIBE, updates, and plain search text are rejected before the request is sent
-- Standard prefixes (`wd:`, `wdt:`, `p:`, `ps:`, `pq:`, `wikibase:`, `bd:`) and the `wikibase:label` SERVICE (when the query uses a `?<var>Label`, `?<var>Description`, or `?<var>AltLabel` variable) are added automatically; `language` takes one code or a fallback list like `fr,en`
-- Scholarly articles and their triples (DOI, PMID, authorship) live in a separate graph, reachable only inside `SERVICE wdsubgraph:scholarly_articles { … }` (`wdsubgraph:` is predeclared); read an article's label inside that block with `BIND(?paperLabel AS ?paperLabel)` and a label SERVICE there
+- The server adds missing standard prefixes (`wd:`, `wdt:`, `p:`, `ps:`, `pq:`, `wikibase:`, `bd:`, `rdfs:`, `schema:`). Declarations can share a line. It adds `SERVICE wikibase:label` for label, description or alias variables such as `?paperLabel` unless the query supplies its own label service. `language` accepts one code or a fallback list like `fr,en`.
+- Use `graph: "scholarly"` for article queries and aggregations. Labels resolve on the selected graph. If an author or journal comes back as an ID, pass it to `wikidata_get_labels`.
+- On the default `main` graph, join articles with `SERVICE wdsubgraph:scholarly_articles { … }`. The Query Service predeclares `wdsubgraph:`. The [SPARQL examples](./skills/wikidata-guide/references/sparql-patterns.md#scholarly-articles) show both routes and how to label articles inside a join.
 - Results are SPARQL 1.1 JSON bindings, at most 4,000 rows per call; a larger result returns its first 4,000 with `truncated`, `shown`, `cap`, and a notice to narrow the `WHERE` clause or aggregate, or, for a result not much larger, to page with `ORDER BY` plus `LIMIT`/`OFFSET` (`totalCount` appears only when the whole result was read). A result body past 8 MiB fails as `result_too_large`
 - Client `timeout` is 1–55s (server hard limit 60s); the Query Service allows each client (user agent and IP) 60 seconds of query processing time per 60 seconds and each IP at most 5 parallel queries
 
@@ -116,8 +118,9 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 
 ### `wikidata_resolve_external_id` <sub>tool</sub>
 
-- Resolves external IDs to Q-IDs, including DOI, PMID, ORCID, OpenAlex and IMDb IDs. Also recognizes PMC article URLs and `PMC`-prefixed IDs (P932), ROR URLs and mixed-case IDs (P6782), grouped ISNIs and ISNI URLs (P213), and arXiv labels, abstract URLs and PDF URLs (P818).
-- For a versioned arXiv ID such as `math/0312314v1`, `value` keeps the version. A claim for that version takes priority over any claim for the base ID, regardless of rank.
+- Resolves DOI, PMID, ORCID, OpenAlex and IMDb IDs, PMC article URLs and `PMC`-prefixed IDs (P932), ROR URLs and mixed-case IDs (P6782), grouped ISNIs, `ISNI` labels and ISNI URLs (P213), and arXiv labels, abstract, PDF and HTML URLs (P818), including `www.arxiv.org`.
+- Supply a nonblank identifier after any resolver prefix. For DOI URLs, the resolver tries the literal suffix after the host first, then a percent-decoded spelling. `value` echoes the first form searched.
+- For a versioned arXiv ID such as `math/0312314v1`, `value` keeps the version. A claim for that version takes priority over any claim for the base ID, regardless of rank. A legacy ID such as `math.RT/0309136v1` also matches the spelling without the subject class.
 - ISBN-13 (P212) and ISBN-10 (P957) keep the supplied spelling first. A valid ISBN can also match its hyphenated or compact spelling within the same scheme.
 - The property must have data type `external-id`; item-valued or media properties (e.g. `P31`, `P18`) are rejected
 - Searches the main graph and the scholarly-article graph (where scholarly articles and their DOIs and PMIDs live) in parallel; a graph that does not answer is named in `unavailableGraphs`, and the result covers the other
@@ -128,7 +131,8 @@ The published [wikidata-guide](./skills/wikidata-guide/SKILL.md) covers entity d
 
 ### `wikidata://entity/{id}` <sub>resource</sub>
 
-- Compact markdown summary — English label and description, the number of label languages with a sample of five, instance-of (`P31`), enwiki Wikipedia link, image (`P18`), and the number of properties with statements
+- Compact Markdown summary with English label and description, the number of label languages and a sample of five, English Wikipedia link and number of properties with statements.
+- Shows up to three instance-of claims (`P31`) and one image (`P18`). Each property uses preferred statements if present, otherwise normal ones. Deprecated statements are excluded. `unknown value` and `no value` distinguish an unspecified value from an explicit absence.
 - Returned as `text/markdown`; for full entity data, use `wikidata_get_entity`
 - Use a Q-ID or P-ID. `resources/read` returns `error.data.reason` of `invalid_id` for malformed IDs or `entity_not_found` for unassigned or out-of-range IDs. `error.data.recovery.hint` gives the next step.
 

@@ -73,9 +73,19 @@ LIMIT 20
 
 ## Scholarly articles
 
-Scholarly articles, and every triple they own (DOI, PMID, authorship), live in a separate graph. A query reaches them only inside `SERVICE wdsubgraph:scholarly_articles { … }`; `wdsubgraph:` is predeclared. For a single DOI or PMID, `wikidata_resolve_external_id` is the shorter route: it searches both graphs.
+Use `graph: "scholarly"` when all the triples you need belong to articles. For a single DOI or PMID lookup, `wikidata_resolve_external_id` searches both graphs. To get a paper and its authors together, run this SELECT on the scholarly graph.
 
-The label SERVICE the server injects runs on the main graph, so it cannot label an article. Read the article's label inside the block: `BIND(?paperLabel AS ?paperLabel)` and a label SERVICE there. Without the `BIND` the label comes back unbound. A query that writes its own label SERVICE gets none injected, so add a top-level one when the query also needs main-graph labels.
+```sparql
+SELECT ?paper ?paperLabel ?author WHERE {
+  ?paper wdt:P356 "10.1038/NATURE14539" ; wdt:P50 ?author .
+}
+ORDER BY ?author
+LIMIT 5
+```
+
+The injected label service runs on the selected graph. It can label the paper there, but authors and journals may have labels only on the main graph. Pass their IDs to `wikidata_get_labels` or join `SERVICE wdsubgraph:wikidata_main { ?author rdfs:label ?name . FILTER(lang(?name) = "en") }` inside the `WHERE` block. The Query Service predeclares `wdsubgraph:`.
+
+For a join from the default `main` graph, put article patterns inside `SERVICE wdsubgraph:scholarly_articles`. In this example, the inner label service reads the paper title. The `BIND` makes `?paperLabel` visible outside the block. Without it, the variable comes back unbound. When you write a label service explicitly, the server skips injection. Add a top-level label service if you also need main-graph labels.
 
 ```sparql
 SELECT ?paper ?paperLabel WHERE {
