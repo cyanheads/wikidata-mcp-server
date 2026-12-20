@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.4](changelog/0.4.x/0.4.4.md) — 2026-12-20
+
+SPARQL queries can target the scholarly graph directly, and external ID lookups recognize more arXiv, ISNI and DOI forms.
+
 ## [0.4.3](changelog/0.4.x/0.4.3.md) — 2026-12-13
 
 External ID lookups recognize more resolver URLs, and batch labels show where merged Wikidata IDs redirect.
