@@ -7,8 +7,7 @@
       "tsc-alias",
       "depcheck",
       "@cyanheads/mcp-ts-core",
-      "@socketsecurity/bun-security-scanner",
-      "tsx"
+      "@socketsecurity/bun-security-scanner"
     ],
     "ignorePatterns": []
   },
