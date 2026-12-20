@@ -14,10 +14,8 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  normalizeExternalId,
-  wikidataResolveExternalId,
-} from '@/mcp-server/tools/definitions/resolve-external-id.tool.js';
+import { wikidataResolveExternalId } from '@/mcp-server/tools/definitions/resolve-external-id.tool.js';
+import { normalizeExternalId } from '@/mcp-server/tools/normalize-external-id.js';
 import { WikidataRestService } from '@/services/wikidata/wikidata-rest-service.js';
 import {
   type SparqlQueryOptions,
@@ -887,6 +885,77 @@ describe('wikidataResolveExternalId', () => {
       expect(result.structuredContent).not.toHaveProperty('unavailableGraphs');
     });
 
+    it.each([
+      { property: 'P356', value: '   ' },
+      { property: 'P356', value: 'doi:' },
+      { property: 'P698', value: 'PMID:' },
+      { property: 'P496', value: 'ORCID:' },
+      { property: 'P214', value: ' \t' },
+    ])('rejects blank value before I/O (%j)', async (input) => {
+      const result = await call(input);
+      expect(mockFetchPropertyDataType).not.toHaveBeenCalled();
+      expect(mockQuery).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'blank_value', recovery: { hint: expect.stringContaining('value') } },
+        },
+      });
+      expect(text(result)).toContain('blank_value');
+      expect(text(result)).toContain('value');
+    });
+
+    it.each([
+      {
+        property: 'P818',
+        value: 'https://www.arxiv.org/html/MATH.RT/0309136V1',
+        echo: 'math.RT/0309136v1',
+        forms:
+          '("math.RT/0309136v1" 0) ("math/0309136v1" 1) ("math.RT/0309136" 2) ("math/0309136" 3)',
+        first: 1,
+        later: 2,
+      },
+      {
+        property: 'P356',
+        value: 'https://doi.org/10.1038%2fa',
+        echo: '10.1038%2FA',
+        forms: '("10.1038%2FA" 0) ("10.1038/A" 1)',
+        first: 0,
+        later: 1,
+      },
+    ])(
+      'orders $property variants across graphs before rank',
+      async ({ property, value, echo, forms, first, later }) => {
+        byGraph({
+          main: answer({ ...claim('Q2', 'Later'), form: formBinding(later) }),
+          scholarly: answer({
+            ...claim('Q1', 'Earlier'),
+            form: formBinding(first),
+            rank: rankBinding('Deprecated'),
+            best: bestBinding(false),
+          }),
+        });
+        const result = await call({ property, value });
+        expect(mockQuery).toHaveBeenCalledTimes(2);
+        for (const [query] of mockQuery.mock.calls)
+          expect(query).toContain(`VALUES (?value ?form) { ${forms} }`);
+        expect(result.structuredContent).toMatchObject({
+          value: echo,
+          match: { id: 'Q1', rank: 'deprecated' },
+        });
+        expect(text(result)).toContain(echo);
+        expect(text(result)).toContain('**QID:** Q1');
+      },
+    );
+
+    it('escapes literal and decoded line breaks inside SPARQL values', async () => {
+      byGraph({ main: answer(), scholarly: answer() });
+      await call({ property: 'P356', value: 'doi.org/10.1234/a\rb%0Ac' });
+      expect(mockQuery.mock.calls[0]?.[0]).toContain(
+        '("10.1234/A\\rB%0AC" 0) ("10.1234/A\\rB\\nC" 1)',
+      );
+    });
+
     it('uses a normalized arXiv ID in both graphs and echoes it on both surfaces', async () => {
       mockQuery.mockImplementation(
         (query: string, _language, _timeoutMs, _ctx, options?: SparqlQueryOptions) =>
@@ -1586,7 +1655,20 @@ describe('normalizeExternalId', () => {
     ['P957', '0679720758', ['0679720758', '0-679-72075-8']],
     ['P957', '195043303x', ['195043303x', '1-950433-03-X', '195043303X']],
     ['P818', 'arXiv:hep-th/9901001v2', ['hep-th/9901001v2', 'hep-th/9901001']],
-    ['P818', 'https://arxiv.org/abs/math.GT/0309136v1', ['math.GT/0309136v1', 'math.GT/0309136']],
+    [
+      'P818',
+      'https://arxiv.org/abs/math.GT/0309136v1',
+      ['math.GT/0309136v1', 'math/0309136v1', 'math.GT/0309136', 'math/0309136'],
+    ],
+    ['P818', 'www.ARXIV.ORG/pdf/HEP-TH/9711200V1.pdf', ['hep-th/9711200v1', 'hep-th/9711200']],
+    ['P818', 'arXiv:1706.03762V7', ['1706.03762v7', '1706.03762']],
+    ['P818', 'https://arxiv.org/html/1706.03762v7', ['1706.03762v7', '1706.03762']],
+    ['P818', 'https://www.arxiv.org/abs/1706.03762', ['1706.03762']],
+    ['P818', 'CS.AI/0309136', ['cs.AI/0309136', 'cs/0309136']],
+    ['P213', 'isni: 0000 0001 2146 438x', ['000000012146438X']],
+    ['P213', 'ISNI 0000-0001-2146-438X', ['000000012146438X']],
+    ['P356', 'DX.DOI.ORG/10.1234%2Fa%252Fb/', ['10.1234%2FA%252FB/', '10.1234/A%2FB/']],
+    ['P356', 'www.doi.org/10.1234/%61+b', ['10.1234/%61+B', '10.1234/A+B']],
     ['P818', 'math/0312314v1', ['math/0312314v1', 'math/0312314']],
     ['P818', 'arxiv.org/pdf/math/0312314v1.pdf/', ['math/0312314v1', 'math/0312314']],
     ['P818', '0704.0001v12/', ['0704.0001v12', '0704.0001']],
@@ -1652,6 +1734,12 @@ describe('normalizeExternalId', () => {
     ['P496', 'ORCID: 0000-0003-2992-658X', ['0000-0003-2992-658X']],
     // DOI: every resolver host with or without a scheme, the label and its space; a final slash stays.
     ['P356', 'doi: 10.1038/nature14539', ['10.1038/NATURE14539']],
+    ['P356', 'doi:10.1234/a%2Fb', ['10.1234/A%2FB']],
+    ['P356', '10.1234/a%2Fb', ['10.1234/A%2FB']],
+    ['P356', 'https://doi.org/10.1234/50%', ['10.1234/50%']],
+    ['P356', 'https://doi.org/10.1234/%FF', ['10.1234/%FF']],
+    ['P213', 'ISNI: 0000 0001 2146', ['ISNI: 0000 0001 2146']],
+    ['P818', 'arXiv:', ['arXiv:']],
     ['P356', 'doi.org/10.1038/nature14539', ['10.1038/NATURE14539']],
     ['P356', 'www.doi.org/10.1038/nature14539', ['10.1038/NATURE14539']],
     ['P356', 'HTTPS://DX.DOI.ORG/10.1038/nature14539', ['10.1038/NATURE14539']],
@@ -1845,6 +1933,29 @@ describe('normalizeExternalId timing', () => {
       320_000,
     ],
     ['P213', 'an ISNI path', (n: number) => `isni.org/isni/${longLine(n)}`, 80_000],
+    ['P213', 'a label and a long line', (n: number) => `ISNI: ${longLine(n)}`, 80_000],
+    ['P356', 'an encoded line ending', (n: number) => `doi.org/%2F${longLine(n)}`, 80_000],
+    ['P356', 'an encoded DOI with line breaks', (n: number) => `doi.org/%2F${breaks(n)}x`, 80_000],
+    [
+      'P818',
+      'a long classified archive',
+      (n: number) => `arxiv.org/html/${'A'.repeat(n)}.RT/0309136V1`,
+      80_000,
+    ],
+    ['P213', 'a label with line breaks', (n: number) => `ISNI${breaks(n)}x`, 80_000],
+    [
+      'P356',
+      'encoded slashes',
+      (n: number) => `doi.org/10.1234/${'%2F'.repeat(Math.ceil(n / 3))}`,
+      320_000,
+    ],
+    ['P356', 'a malformed final escape', (n: number) => `doi.org/10.1234/${digits(n)}%`, 320_000],
+    [
+      'P818',
+      'a classified HTML revision',
+      (n: number) => `www.arxiv.org/html/MATH.RT/0309136V${digits(n)}`,
+      320_000,
+    ],
     ['P6782', 'a ROR path', (n: number) => `ror.org/${breaks(n)}x`, 80_000],
     ['P818', 'a PDF path', (n: number) => `arxiv.org/pdf/math/0312314v${digits(n)}x.pdf`, 320_000],
     ['P818', 'a versioned ID', (n: number) => `arXiv:2002.11618v${digits(n)}`, 320_000],

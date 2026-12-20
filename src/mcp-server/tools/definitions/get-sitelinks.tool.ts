@@ -92,6 +92,13 @@ export const wikidataGetSitelinks = tool('wikidata_get_sitelinks', {
 
   errors: [
     {
+      reason: 'blank_site',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A site code contains only whitespace.',
+      recovery:
+        'Supply a code such as enwiki for each entry in sites, or omit sites for all links.',
+    },
+    {
       reason: 'entity_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'No item exists at this Q-ID — either unassigned or out of range.',
@@ -114,6 +121,10 @@ export const wikidataGetSitelinks = tool('wikidata_get_sitelinks', {
         'not_an_item',
         `"${input.id}" is not a Q-ID. Only Wikidata items have sitelinks.`,
       );
+    }
+
+    if (input.sites?.some((site) => !site.trim())) {
+      throw ctx.fail('blank_site', 'sites contains a blank site code.');
     }
 
     const svc = getWikidataRestService();

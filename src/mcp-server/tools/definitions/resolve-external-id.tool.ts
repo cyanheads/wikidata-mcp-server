@@ -6,8 +6,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, serializationError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { parse as parseIsbn } from 'isbn3';
 import { DEFAULT_LANGUAGE, languageCode } from '@/mcp-server/tools/language-code.js';
+import { normalizeExternalId } from '@/mcp-server/tools/normalize-external-id.js';
 import { isUpstreamUnavailable } from '@/mcp-server/tools/upstream-unavailable.js';
 import type { SparqlBinding } from '@/services/wikidata/types.js';
 import {
@@ -20,154 +20,6 @@ import {
   getWikidataSparqlService,
   type SparqlGraph,
 } from '@/services/wikidata/wikidata-sparql-service.js';
-
-/**
- * The resolver prefix each property's identifiers are commonly presented behind — a resolver URL
- * (`https://`, `http://`, or no scheme ahead of the host) or a scheme label like `doi:` — none of
- * which is part of the value Wikidata stores. Each pattern is `^`-anchored, case-insensitive, and
- * matches the prefix alone, so it never reads past it into the identifier. A trailing slash is the
- * property's own step: PubMed and ORCID drop it, and a DOI keeps it, since a DOI suffix can end in
- * one.
- */
-const RESOLVER_PREFIXES: Record<string, RegExp> = {
-  P356: /^(?:(?:https?:\/\/)?(?:dx\.|www\.)?doi\.org\/|doi:)/i,
-  P698: /^(?:(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|www\.ncbi\.nlm\.nih\.gov\/pubmed)\/|pmid[:\s]*)/i,
-  P496: /^(?:(?:https?:\/\/)?(?:www\.)?orcid\.org\/|orcid:)/i,
-  /** Only strip a collection path when it agrees with the ID, including legacy venue IDs. */
-  P10283:
-    /^(?:https?:\/\/)?(?:(?:api|explore)\.)?openalex\.org\/(?:(?:authors|people)\/(?=a)|awards\/(?=g)|concepts\/(?=c)|institutions\/(?=i)|(?:venues|sources|journals)\/(?=[vs])|works\/(?=w)|publishers\/(?=p)|funders\/(?=f)|topics\/(?=t))?/i,
-  /** IMDb's page path for each kind of ID; whatever follows the ID in a URL is page path too. */
-  P345: /^(?:https?:\/\/)?(?:www\.|m\.)?imdb\.com\/(?:title|name|company|event)\//i,
-  P932: /^(?:(?:https?:\/\/)?(?:pmc\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pmc|europepmc\.org)\/articles\/)?pmc/i,
-  P6782: /^(?:https?:\/\/)?ror\.org\//i,
-  P213: /^(?:https?:\/\/)?(?:(?:www\.)?isni\.org|isni-url\.oclc\.nl)\/isni\//i,
-  P818: /^(?:arxiv:|(?:https?:\/\/)?arxiv\.org\/(?:abs|pdf)\/)/i,
-};
-
-/** Modern and legacy arXiv identifiers, including a version when given. */
-const ARXIV_ID = /^(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v[1-9]\d*)?$/;
-
-/** Compact or four groups with a consistent separator. */
-const ISNI = /^\d{4}([ -]?)\d{4}\1\d{4}\1\d{3}[\dX]$/i;
-
-/**
- * An IMDb ID as P345 stores it, read case-insensitively: a two-letter prefix and digits, or one of
- * the two compound forms P345's format admits — a title's character page, and an event's ceremony
- * by year, which IMDb URLs number within the year (`/1`, `/2`). The ceremony number is captured.
- */
-const IMDB_ID = /^(?:tt\d+\/characters\/nm\d+|ev\d+\/\d{4}(\/[12])?|[a-z]{2}\d+)/i;
-
-/** The value without one trailing slash. */
-const dropTrailingSlash = (value: string): string =>
-  value.endsWith('/') ? value.slice(0, -1) : value;
-
-/**
- * An ORCID iD in its stored `0000-0000-0000-000X` form: hyphens and spaces regrouped, and the
- * check character `x` written `X`, the only case stored. A value that is not 16 characters once
- * regrouped is left as given.
- */
-function normalizeOrcid(value: string): string {
-  const compact = value.replace(/[-\s]/g, '');
-  if (compact.length !== 16) return value;
-  return `${compact.slice(0, 4)}-${compact.slice(4, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 15)}${compact.slice(15).toUpperCase()}`;
-}
-
-/**
- * The forms an IMDb ID is looked up in, or undefined when `path` holds none. IMDb IDs are stored
- * lowercase, so the ID is lowercased. From a URL (`fromUrl`), the ID ends where its pattern does
- * and the page path after it is dropped; a bare value must be an ID and nothing else.
- *
- * A ceremony numbered within its year is stored with the number only for a year that held two;
- * other years are stored as `ev…/<year>`. So a numbered ceremony is tried as given, then without
- * the number.
- */
-function imdbIdForms(path: string, fromUrl: boolean): string[] | undefined {
-  const match = IMDB_ID.exec(path);
-  if (match === null || (!fromUrl && match[0].length !== path.length)) return;
-  const id = match[0].toLowerCase();
-  return match[1] === undefined ? [id] : [id, id.slice(0, -match[1].length)];
-}
-
-/**
- * An OpenAlex ID's forms. P10283 stores the entity letter in either case (`A5035517966`,
- * `a5041957172`), and each ID resolves only in the case it is stored in, so the value is tried as
- * given and then with its leading letter's case flipped.
- */
-function openAlexForms(value: string, given: string): string[] {
-  if (!/^[a-z]\d+$/i.test(value)) return [given];
-  const upper = value.toUpperCase();
-  return [value, upper === value ? value.toLowerCase() : upper];
-}
-
-/** Same-scheme ISBN variants, with the trimmed input first to preserve existing exact matches. */
-function isbnForms(given: string, scheme: '10' | '13'): string[] {
-  const label = /^ISBN(?:-(10|13))?(?:\s*:\s*|\s+)/i.exec(given);
-  const declaredScheme = label?.[1];
-  if (declaredScheme && declaredScheme !== scheme) return [given];
-
-  const compact = given.slice(label?.[0].length ?? 0).replace(/[-\s]/g, '');
-  const isbn = (scheme === '13' ? /^\d{13}$/ : /^\d{9}[\dXx]$/).test(compact)
-    ? parseIsbn(compact)
-    : null;
-  if (!isbn) return [given];
-  if (scheme === '13') return [...new Set([given, isbn.isbn13h, isbn.isbn13])];
-  if (isbn.isbn10h && isbn.isbn10) return [...new Set([given, isbn.isbn10h, isbn.isbn10])];
-  return [given];
-}
-
-/**
- * The forms of `value` to look up for `property`, in the order they are tried: the first is the
- * value searched, and a later one matters only when no claimant holds an earlier one. OpenAlex,
- * numbered IMDb ceremonies, versioned arXiv identifiers, and ISBNs can search more than one form.
- *
- * The value is trimmed, a known resolver prefix stripped, and the remainder trimmed again — the
- * first trim because the prefixes are `^`-anchored, the second for the space a label prefix like
- * `doi: ` leaves. The strip runs ahead of each property's own step: ORCID's regrouping is gated on
- * a length a URL-prefixed value never has. Every property is trimmed, not only those whose step
- * happens to discard whitespace, so a padded DOI or IMDb ID never reaches the query intact.
- */
-export function normalizeExternalId(property: string, value: string): string[] {
-  const given = value.trim();
-  const prefix = RESOLVER_PREFIXES[property]?.exec(given)?.[0];
-  const bare = prefix ? given.slice(prefix.length).trim() : given;
-  switch (property) {
-    case 'P356':
-      return [bare.toUpperCase()];
-    case 'P698':
-      return [dropTrailingSlash(bare)];
-    case 'P496':
-      return [normalizeOrcid(dropTrailingSlash(bare))];
-    case 'P10283':
-      return openAlexForms(dropTrailingSlash(bare), given);
-    case 'P345':
-      // A value that holds no IMDb ID — a URL to another page included — is sent as given.
-      return imdbIdForms(bare, bare !== given) ?? [given];
-    case 'P932': {
-      const id = dropTrailingSlash(bare);
-      return [/^[1-9]\d+$/.test(id) ? id : given];
-    }
-    case 'P6782': {
-      const id = dropTrailingSlash(bare);
-      return [/^[a-z0-9]{9}$/i.test(id) ? id.toLowerCase() : given];
-    }
-    case 'P213': {
-      const id = dropTrailingSlash(bare);
-      return [ISNI.test(id) ? id.replace(/[ -]/g, '').toUpperCase() : given];
-    }
-    case 'P818': {
-      const path = dropTrailingSlash(bare);
-      const id = prefix?.toLowerCase().endsWith('/pdf/') ? path.replace(/\.pdf$/i, '') : path;
-      const base = ARXIV_ID.exec(id)?.[1];
-      return base && base !== id ? [id, base] : [base ?? given];
-    }
-    case 'P212':
-      return isbnForms(given, '13');
-    case 'P957':
-      return isbnForms(given, '10');
-    default:
-      return [given];
-  }
-}
 
 /** A statement's rank, in the vocabulary wikidata_get_statements reports it in. */
 const STATEMENT_RANK = z.enum(['preferred', 'normal', 'deprecated']);
@@ -277,7 +129,7 @@ const claimantLine = (entry: { id: string; label: string; rank: StatementRank })
 export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
   title: 'Resolve Wikidata External ID',
   description:
-    'Look up a Wikidata entity by an external identifier such as a DOI, PubMed ID, ORCID iD, OpenAlex ID, or IMDb ID. Returns match=<entity> on success, match=null when not found, and match=null with multipleMatches populated when a Wikidata data integrity issue causes more than one entity to claim the same external ID. The identifier matches through statements of every rank — entities holding it at best rank first, then at another non-deprecated rank, then deprecated — and each match reports the rank of the statement it was found through. The lookup searches both the main Wikidata graph and the scholarly-article graph, where scholarly articles and the DOIs and PubMed IDs on them live; when one does not answer, the result covers the other, with unavailableGraphs naming the one missed. Common cross-server join use cases: CrossRef DOI → Wikidata paper QID (P356), PubMed PMID → Wikidata paper QID (P698), ORCID → author QID (P496), OpenAlex ID → entity QID (P10283). The property must be one whose Wikidata data type is external-id — item-valued or media properties (e.g. P31 instance-of, P18 image) are rejected rather than returning an empty match. Known value forms are normalized automatically. Surrounding whitespace is trimmed. Resolver prefixes are stripped, in any case and with https://, http://, or no scheme: doi.org/, dx.doi.org/, www.doi.org/, and doi: for DOIs; pubmed.ncbi.nlm.nih.gov/, www.ncbi.nlm.nih.gov/pubmed/, and PMID: for PubMed IDs; orcid.org/, www.orcid.org/, and orcid: for ORCID iDs; openalex.org/, api.openalex.org/, and explore.openalex.org/ with an optional entity path for OpenAlex IDs; and the title, name, company, and event pages of imdb.com, www.imdb.com, and m.imdb.com for IMDb IDs; ror.org/ for ROR, PMC article URLs on NCBI and Europe PMC, isni.org/isni/, www.isni.org/isni/, and isni-url.oclc.nl/isni/ for ISNI, and arxiv.org/abs/, arxiv.org/pdf/ (with or without .pdf), or arXiv: for arXiv. OpenAlex, ROR, PMC, ISNI, and arXiv accept one trailing slash. ROR IDs are lowercased, PMC is stripped from numeric PMCIDs, and ISNI groups separated by spaces or hyphens are compacted with an uppercase X check character. A modern or legacy arXiv ID with a version is tried first at every rank before the unversioned ID. DOIs are uppercased, ORCID iDs regrouped with hyphens and an uppercase X check character, and IMDb IDs lowercased. An OpenAlex ID is stored with its entity letter in either case, so it is tried as given and then with that letter in the other case. Valid ISBN-13 (P212) and ISBN-10 (P957) inputs are tried as given first, followed by hyphenated and compact forms of the same scheme.',
+    'Look up a Wikidata entity by an external identifier such as a DOI, PubMed ID, ORCID iD, OpenAlex ID, or IMDb ID. Returns match=<entity> on success, match=null when not found, and match=null with multipleMatches populated when a Wikidata data integrity issue causes more than one entity to claim the same external ID. The identifier matches through statements of every rank — entities holding it at best rank first, then at another non-deprecated rank, then deprecated — and each match reports the rank of the statement it was found through. The lookup searches both the main Wikidata graph and the scholarly-article graph, where scholarly articles and the DOIs and PubMed IDs on them live; when one does not answer, the result covers the other, with unavailableGraphs naming the one missed. Common cross-server join use cases: CrossRef DOI → Wikidata paper QID (P356), PubMed PMID → Wikidata paper QID (P698), ORCID → author QID (P496), OpenAlex ID → entity QID (P10283). The property must be one whose Wikidata data type is external-id — item-valued or media properties (e.g. P31 instance-of, P18 image) are rejected rather than returning an empty match. Known value forms are normalized automatically. Surrounding whitespace is trimmed. Resolver prefixes are stripped, in any case and with https://, http://, or no scheme: doi.org/, dx.doi.org/, www.doi.org/, and doi: for DOIs; pubmed.ncbi.nlm.nih.gov/, www.ncbi.nlm.nih.gov/pubmed/, and PMID: for PubMed IDs; orcid.org/, www.orcid.org/, and orcid: for ORCID iDs; openalex.org/, api.openalex.org/, and explore.openalex.org/ with an optional entity path for OpenAlex IDs; and the title, name, company, and event pages of imdb.com, www.imdb.com, and m.imdb.com for IMDb IDs; ror.org/ for ROR, PMC article URLs on NCBI and Europe PMC, isni.org/isni/, www.isni.org/isni/, and isni-url.oclc.nl/isni/ for ISNI. ISNI labels accept a colon or space. arXiv accepts the arXiv: label and arxiv.org links (optional www., abs, html or pdf paths, optional .pdf on PDFs). OpenAlex, ROR, PMC, ISNI, and arXiv accept one trailing slash. ROR IDs are lowercased, PMC is stripped from numeric PMCIDs, and ISNI groups separated by spaces or hyphens are compacted with an uppercase X check character. A modern or legacy arXiv ID with a version is tried first at every rank before the unversioned ID. Both the version marker and legacy archive name accept either case. Within each revision, try the subject class as supplied and then omit it. For DOI URLs, try the identifier as written before decoding percent escapes. DOIs are uppercased, ORCID iDs regrouped with hyphens and an uppercase X check character, and IMDb IDs lowercased. An OpenAlex ID is stored with its entity letter in either case, so it is tried as given and then with that letter in the other case. Valid ISBN-13 (P212) and ISBN-10 (P957) inputs are tried as given first, followed by hyphenated and compact forms of the same scheme.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -291,7 +143,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
       .string()
       .min(1)
       .describe(
-        'The external identifier value to look up (e.g., "10.1038/nature01234" for a DOI, "32283226" for a PubMed ID, "0000-0002-1825-0097" for an ORCID, "A5035517966" for an OpenAlex ID, "tt0111161" for an IMDb ID). Accepts resolver or page URLs for DOI, PubMed, ORCID, OpenAlex, IMDb, ROR, PMC, ISNI, and arXiv (abs or pdf, optional .pdf on PDF paths). Versioned arXiv IDs match at any rank before the base ID. Also accepts PMC-prefixed PMCIDs, four ISNI groups separated by spaces or hyphens, arXiv: labels, and ISBN-13 (P212) or ISBN-10 (P957) with or without hyphens or an ISBN label.',
+        'The external identifier value to look up (e.g., "10.1038/nature01234" for a DOI, "32283226" for a PubMed ID, "0000-0002-1825-0097" for an ORCID, "A5035517966" for an OpenAlex ID, "tt0111161" for an IMDb ID). Accepts resolver or page URLs for DOI, PubMed, ORCID, OpenAlex, IMDb, ROR, PMC, ISNI, and arXiv (optional www., abs, html or pdf, optional .pdf on PDF paths). Percent-encoded DOI URLs also match their decoded form. Versioned arXiv IDs (v or V) match at any rank before the base ID. Also accepts PMC-prefixed PMCIDs, ISNI labels (ISNI: or ISNI followed by a space), four ISNI groups separated by spaces or hyphens, arXiv: labels, and ISBN-13 (P212) or ISBN-10 (P957) with or without hyphens or an ISBN label.',
       ),
     language: languageCode()
       .default(DEFAULT_LANGUAGE)
@@ -327,7 +179,7 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
     value: z
       .string()
       .describe(
-        'The first value searched (may differ from input due to canonicalization). Alternate forms for OpenAlex IDs, numbered IMDb ceremonies, versioned arXiv IDs, and ISBNs match only when no entity holds an earlier form.',
+        'The first value searched (may differ from input due to canonicalization). Alternate forms for DOI URLs, OpenAlex IDs, numbered IMDb ceremonies, versioned or subject-qualified arXiv IDs, and ISBNs match only when no entity holds an earlier form.',
       ),
     unavailableGraphs: z
       .array(
@@ -383,6 +235,12 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
 
   errors: [
     {
+      reason: 'blank_value',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The normalized external identifier is empty.',
+      recovery: 'Supply an identifier in value, such as 10.1038/s41586-021-03819-2 for P356.',
+    },
+    {
       reason: 'invalid_property',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Property input does not identify a P-ID in any supported form.',
@@ -407,6 +265,10 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
         `"${input.property}" is not a valid property ID. Expected P followed by digits.`,
       );
     }
+
+    const forms = normalizeExternalId(prop, input.value);
+    const normalizedValue = forms[0];
+    if (!normalizedValue) throw ctx.fail('blank_value', 'value contains no external identifier.');
 
     /**
      * Reject a property that cannot carry an external identifier before spending a SPARQL
@@ -439,8 +301,6 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
       );
     }
 
-    const forms = normalizeExternalId(prop, input.value);
-    const normalizedValue = forms[0] as string;
     ctx.log.info('Resolving external ID', {
       property: prop,
       value: normalizedValue,
@@ -449,9 +309,12 @@ export const wikidataResolveExternalId = tool('wikidata_resolve_external_id', {
 
     const svc = getWikidataSparqlService();
 
-    // Escape each form for a SPARQL string literal — backslashes and double quotes.
+    // Decoded DOI URLs can also introduce line breaks into a short SPARQL literal.
     const valueRows = forms
-      .map((form, index) => `("${form.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}" ${index})`)
+      .map(
+        (form, index) =>
+          `("${form.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replaceAll('\r', '\\r').replaceAll('\n', '\\n')}" ${index})`,
+      )
       .join(' ');
 
     /**

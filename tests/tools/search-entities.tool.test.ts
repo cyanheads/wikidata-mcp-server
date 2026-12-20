@@ -184,6 +184,26 @@ describe('wikidataSearchEntities', () => {
         match: { type: 'label', language: 'en' },
       }));
 
+    it.each([{ query: '  \t\n' }])('rejects blank query before I/O (%j)', async (input) => {
+      const result = await call(input);
+      expect(mockSearch).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'blank_query', recovery: { hint: expect.stringContaining('query') } },
+        },
+      });
+      expect(textOf(result)).toContain('blank_query');
+      expect(textOf(result)).toContain('query');
+    });
+
+    it('preserves surrounding spaces on a nonblank search', async () => {
+      mockSearch.mockResolvedValue([]);
+      const result = await call({ query: '  Ada  ' });
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: '  Ada  ', shown: 0 });
+      expect(mockSearch.mock.calls[0]?.[0]).toBe('  Ada  ');
+    });
+
     it('a full page carries nextOffset, truncated, shown, cap, and a notice naming nextOffset', async () => {
       mockSearch.mockResolvedValue(hits(50));
 

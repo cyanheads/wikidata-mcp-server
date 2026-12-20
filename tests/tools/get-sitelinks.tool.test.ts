@@ -278,6 +278,29 @@ describe('wikidataGetSitelinks', () => {
     const textOf = (result: { content: unknown[] }) =>
       result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
 
+    it.each([
+      { id: 'Q42', sites: ['   '] },
+      { id: 'Q42', sites: ['enwiki', '\t '] },
+    ])('rejects blank sites before I/O (%j)', async (input) => {
+      const result = await call(input);
+      expect(mockFetchSitelinks).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'blank_site', recovery: { hint: expect.stringContaining('sites') } },
+        },
+      });
+      expect(textOf(result)).toContain('blank_site');
+      expect(textOf(result)).toContain('sites');
+    });
+
+    it('preserves an empty site list as an unrestricted selection', async () => {
+      mockFetchSitelinks.mockResolvedValue(mockSitelinks);
+      const result = await call({ id: 'Q76', sites: [] });
+      expect(result.structuredContent).toMatchObject({ count: 3 });
+      expect(textOf(result)).toContain('enwikiquote');
+    });
+
     it('wikis_only keeps exactly the Wikipedia editions, underscore codes included', async () => {
       mockFetchSitelinks.mockResolvedValue(fixture);
 

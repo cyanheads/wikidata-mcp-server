@@ -126,6 +126,12 @@ export const wikidataSearchEntities = tool('wikidata_search_entities', {
 
   errors: [
     {
+      reason: 'blank_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The search query contains only whitespace.',
+      recovery: 'Supply a name or search term in query.',
+    },
+    {
       reason: 'invalid_search_parameter',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The search endpoint refused a request parameter, in practice a language it does not search in such as "mul".',
@@ -144,6 +150,8 @@ export const wikidataSearchEntities = tool('wikidata_search_entities', {
   },
 
   async handler(input, ctx) {
+    if (!input.query.trim()) throw ctx.fail('blank_query', 'query contains no search terms.');
+
     const svc = getWikidataRestService();
     const limit = applyCountLimit(
       input.limit,
