@@ -12,7 +12,8 @@ import { expectBoundedScan } from '../helpers/scan-cost.js';
 
 const mockQuery = vi.fn();
 
-vi.mock('@/services/wikidata/wikidata-sparql-service.js', () => ({
+vi.mock('@/services/wikidata/wikidata-sparql-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/wikidata/wikidata-sparql-service.js')>()),
   getWikidataSparqlService: () => ({ query: mockQuery }),
 }));
 
@@ -156,22 +157,38 @@ describe('wikidataSparqlQuery', () => {
     });
   });
 
-  /** The service reads Retry-After into data.retryAfter; the re-mapped error must keep it. */
-  it('carries the upstream Retry-After through to the throttled error on the wire', async () => {
+  /** Both error surfaces must defer to the upstream delay, even outside the fallback range. */
+  it.each([
+    ['main', '30'],
+    ['scholarly', '120'],
+    ['main', undefined],
+  ] as const)('retains Retry-After on %s when the delay is %s', async (graph, retryAfter) => {
     mockQuery.mockRejectedValue({
-      data: { reason: 'throttled', retryAfter: '30' },
-      message: 'Wikidata SPARQL endpoint is rate-limited. Retry after 30s.',
+      data: { reason: 'throttled', retryAfter },
+      message: 'Wikidata SPARQL endpoint is rate-limited.',
     });
 
     const result = await runToolContract(wikidataSparqlQuery, {
       query: 'SELECT ?item WHERE { ?item wdt:P31 wd:Q5. } LIMIT 10',
-    } as never);
-
-    expect(result.structuredContent).toMatchObject({
-      error: { data: { reason: 'throttled', retryAfter: '30' } },
+      graph,
     });
-    const text = result.content.map((b) => (b as { text: string }).text).join('');
-    expect(text).toContain('retry after `30`');
+
+    const guidance =
+      'Follow Retry-After when present. Otherwise wait 30–60 seconds before retrying.';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'throttled', recovery: { hint: expect.stringContaining(guidance) } },
+      },
+    });
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('');
+    expect(text).toContain(`Recovery: ${guidance}`);
+    if (retryAfter) {
+      expect(result.structuredContent).toHaveProperty('error.data.retryAfter', retryAfter);
+      expect(text).toContain(`retry after \`${retryAfter}\``);
+    } else {
+      expect(result.structuredContent).not.toHaveProperty('error.data.retryAfter');
+      expect(text).not.toContain('retry after `');
+    }
   });
 
   it('re-throws unknown service errors', async () => {
@@ -334,6 +351,7 @@ describe('wikidataSparqlQuery', () => {
 
       expect(result.isError).toBeFalsy();
       expect(mockQuery).toHaveBeenCalledWith(query, expected, 30_000, expect.anything(), {
+        graph: 'main',
         maxRows: 4_000,
       });
     });
@@ -532,7 +550,7 @@ describe('wikidataSparqlQuery', () => {
         expectBoundedScan(build, (query) => {
           // The check runs synchronously before the handler's first await; the promise is discarded.
           Promise.resolve(
-            wikidataSparqlQuery.handler({ query, language: 'en', timeout: 30 }, ctx),
+            wikidataSparqlQuery.handler({ query, graph: 'main', language: 'en', timeout: 30 }, ctx),
           ).catch(() => {});
         });
       },
@@ -598,8 +616,24 @@ describe('wikidataSparqlQuery', () => {
       await run(rows(1), false);
 
       expect(mockQuery).toHaveBeenCalledWith(query, 'en', 30_000, expect.anything(), {
+        graph: 'main',
         maxRows: 4_000,
       });
+    });
+
+    it('keeps the ceiling and caller timeout on the scholarly graph', async () => {
+      serve(rows(4_000), true);
+      const result = await runToolContract(wikidataSparqlQuery, {
+        query,
+        graph: 'scholarly',
+        timeout: 7,
+      });
+      expect(mockQuery).toHaveBeenCalledWith(query, 'en', 7_000, expect.anything(), {
+        graph: 'scholarly',
+        maxRows: 4_000,
+      });
+      expect(structuredOf(result)).toMatchObject({ truncated: true, shown: 4_000, cap: 4_000 });
+      expect(tableRows(textOf(result))).toHaveLength(4_000);
     });
 
     it.each([25, 4_000])(
@@ -724,8 +758,43 @@ describe('wikidataSparqlQuery', () => {
   describe('scholarly graph guidance (#49)', () => {
     const SUBGRAPH = 'SERVICE wdsubgraph:scholarly_articles { … }';
 
+    it('rejects an unknown graph or non-SELECT form before I/O', async () => {
+      expect(
+        wikidataSparqlQuery.input.safeParse({ query: 'SELECT * WHERE {}', graph: 'other' }).success,
+      ).toBe(false);
+      const result = await runToolContract(wikidataSparqlQuery, {
+        query: 'BASE <http://example.org/> PREFIX ex:<http://example.org/#> ASK {}',
+        graph: 'scholarly',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'not_select_query' } },
+      });
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('points a scholarly query past the last row to the main graph on both surfaces', async () => {
+      mockQuery.mockResolvedValue({
+        head: { vars: ['paper'] },
+        results: { bindings: [] },
+        stoppedEarly: false,
+      });
+      const result = await runToolContract(wikidataSparqlQuery, {
+        query: 'SELECT ?paper WHERE { VALUES ?paper { wd:Q28018765 } } LIMIT 1 OFFSET 1',
+        graph: 'scholarly',
+      });
+      const route = 'SERVICE wdsubgraph:wikidata_main';
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        notice: expect.stringContaining(route),
+      });
+      expect(inlineText(result.content.map((b) => ('text' in b ? b.text : '')).join(''))).toContain(
+        route,
+      );
+    });
+
     it('the description routes scholarly articles through the subgraph SERVICE, labels read inside it', () => {
       expect(wikidataSparqlQuery.description).toContain(SUBGRAPH);
+      expect(wikidataSparqlQuery.description).toContain('graph: "scholarly"');
       expect(wikidataSparqlQuery.description).toContain('wdsubgraph: is predeclared');
       expect(wikidataSparqlQuery.description).toContain('BIND(?paperLabel AS ?paperLabel)');
       expect(wikidataSparqlQuery.description).toContain('label SERVICE runs on the main graph');
@@ -743,6 +812,9 @@ describe('wikidataSparqlQuery', () => {
       });
 
       expect((result.structuredContent as { notice: string }).notice).toContain(SUBGRAPH);
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('graph: "scholarly"'),
+      });
       const text = result.content.map((b) => (b as { text: string }).text).join('');
       expect(inlineText(text)).toContain('SERVICE wdsubgraph:scholarly_articles');
     });
@@ -778,6 +850,11 @@ describe('wikidataSparqlQuery', () => {
         error: { data: { recovery: { hint: string } } };
       };
       expect(error.data.recovery.hint).toContain(SUBGRAPH);
+      expect(error.data.recovery.hint).toContain(
+        'When present, line and column refer to your query.',
+      );
+      expect(error.data.recovery.hint).toContain('graph: "scholarly"');
+      expect(error.data.recovery.hint).toContain('SERVICE wdsubgraph:wikidata_main');
     });
   });
 

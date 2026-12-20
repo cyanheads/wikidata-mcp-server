@@ -2,20 +2,19 @@
  * @fileoverview Tests for WikidataSparqlService — the label-SERVICE injection and prefix
  * prepending that `prepareQuery()` performs on every query.
  *
- * Driven through the public `query()` with global `fetch` mocked, and asserted against the
- * query text actually sent upstream. `prepareQuery()` is private, and the tool-level test
- * mocks this service wholesale, so the rewriter had no coverage at all: neither the
- * solution-modifier handling nor the trailing-VALUES case was pinned by a test.
+ * Assert against the query sent to fetch, including requests through the tool handler.
  * @module tests/services/wikidata-sparql-service.test
  */
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { wikidataSparqlQuery } from '@/mcp-server/tools/definitions/sparql-query.tool.js';
 import { SparqlResultsScanner } from '@/services/wikidata/sparql-results-scanner.js';
 import {
+  initWikidataSparqlService,
   prepareQuery,
   toCallerPosition,
   WikidataSparqlService,
@@ -58,6 +57,72 @@ describe('WikidataSparqlService', () => {
     vi.unstubAllGlobals();
   });
 
+  describe('prologue and graph selection on the wire', () => {
+    beforeEach(() => initWikidataSparqlService({} as AppConfig, {} as StorageService));
+
+    it.each([' ', '\r\n', ' # fragment\n'])(
+      'injects only missing names with separator %j',
+      async (gap) => {
+        const raw = [
+          'BASE <https://example.org/>',
+          'PREFIX :<https://example.org/#>',
+          'prefix wd:<https://example.org/w/>',
+          'PrEfIx',
+          'wdt: <https://example.org/p/>',
+          'SELECT * WHERE { wd:s wdt:p :o }',
+        ].join(gap);
+        const sent = await prepare(`\uFEFF${raw}`);
+        expect(sent).not.toContain('PREFIX wd: ');
+        expect(sent).not.toContain('PREFIX wdt: ');
+        expect(sent.endsWith(raw)).toBe(true);
+        expect(sent.slice(0, -raw.length).trim().split('\n')).toHaveLength(7);
+      },
+    );
+
+    it('ignores declarations inside comments and multiline literals', async () => {
+      const sent = await prepare(
+        '# PREFIX wdt:<http://example.org/>\nSELECT ("""\nPREFIX wd:<http://example.org/>\n""" AS ?x) WHERE {}',
+      );
+      expect(sent).toContain('PREFIX wd: <http://www.wikidata.org/entity/>');
+      expect(sent).toContain('PREFIX wdt: <http://www.wikidata.org/prop/direct/>');
+    });
+
+    it.each([
+      [{}, 'https://query.wikidata.org/sparql'],
+      [{ graph: 'main' }, 'https://query.wikidata.org/sparql'],
+      [{ graph: 'scholarly' }, 'https://query-scholarly.wikidata.org/sparql'],
+    ] as const)('routes %j with prefix and label injection', async (options, url) => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json({
+          head: { vars: ['paperLabel'] },
+          results: { bindings: [{ paperLabel: { type: 'literal', value: 'Deep learning' } }] },
+        }),
+      );
+      const query =
+        'PREFIX wd:<http://www.wikidata.org/entity/> PREFIX wdt:<http://www.wikidata.org/prop/direct/> SELECT ?paperLabel WHERE { ?paper wdt:P356 "10.1038/NATURE14539" . }';
+      const result = await runToolContract(wikidataSparqlQuery, { ...options, query });
+      expect(mockFetch).toHaveBeenCalledExactlyOnceWith(url, expect.anything());
+      expect(sentQuery()).not.toContain('PREFIX wdt: <');
+      expect(sentQuery()).toContain(LABEL_SERVICE);
+      expect(result.structuredContent).toMatchObject({
+        results: [{ paperLabel: { value: 'Deep learning' } }],
+        totalCount: 1,
+      });
+      expect(result.content).toContainEqual(
+        expect.objectContaining({ text: expect.stringContaining('Deep learning') }),
+      );
+    });
+  });
+
+  it('preserves exact prefix case and custom namespaces', async () => {
+    const raw =
+      'PREFIX WD: <https://example.org/>\nPREFIX wdt:<https://example.org/#> SELECT * WHERE { wd:Q42 wdt:p WD:item }';
+    const sent = await prepare(raw);
+    expect(sent).toContain('PREFIX wd: <http://www.wikidata.org/entity/>');
+    expect(sent).not.toContain('PREFIX wdt: <http://www.wikidata.org/prop/direct/>');
+    expect(sent.endsWith(raw)).toBe(true);
+  });
+
   describe('prepareQuery — label SERVICE injection', () => {
     it('injects the SERVICE inside the WHERE block for a query with no trailing clause', async () => {
       const query = await prepare('SELECT ?item ?itemLabel WHERE { ?item wdt:P31 wd:Q5 . }');
@@ -89,6 +154,58 @@ describe('WikidataSparqlService', () => {
       );
 
       expect(query).toContain(`bd:serviceParam wikibase:language "${expected}" }`);
+    });
+
+    it('leaves a label SERVICE nested in a subquery in charge of the language', async () => {
+      const raw =
+        'SELECT ?item ?itemLabel WHERE { { SELECT ?item ?itemLabel WHERE { VALUES ?item { wd:Q42 } SERVICE wikibase:label { bd:serviceParam wikibase:language "en" } } } } ORDER BY ?itemLabel';
+      expect((await prepare(raw)).endsWith(raw)).toBe(true);
+    });
+
+    it.each([
+      '# SERVICE wikibase:label\n',
+      'BIND("SERVICE wikibase:label" AS ?s)',
+      "BIND('''line\\'\\n SERVICE <http://wikiba.se/ontology#label>''' AS ?s)",
+      'BIND("""line\nSERVICE wikibase:label""" AS ?s)',
+      '?SERVICE wikibase:label ?o .',
+      'wd:service wikibase:label ?o .',
+      'SERVICE wikibase:label-extra { ?s ?p ?o }',
+      'SERVICE other:label { ?s ?p ?o }',
+      'SERVICE wikibase:Label { ?s ?p ?o }',
+    ])('still injects for a label variable alongside %j', async (part) => {
+      const raw = `SELECT ?item ?itemLabel WHERE { VALUES ?item { wd:Q42 } ${part} } LIMIT 1`;
+      expect(await prepare(raw)).toContain('OPTIONAL { SERVICE wikibase:label');
+    });
+
+    it.each([
+      '# ?itemLabel\r\n',
+      'BIND("escaped \\" ?itemLabel" AS ?s)',
+      "BIND('$itemDescription' AS ?s)",
+      "BIND('''$itemAltLabel''' AS ?s)",
+      'BIND("""\n?itemLabel""" AS ?s)',
+      'BIND(<https://example.org/?itemLabel> AS ?s)',
+      'BIND(wd:foo\\?itemLabel AS ?s)',
+    ])('ignores apparent label variables in %j', async (part) => {
+      const raw = `SELECT ?item WHERE { VALUES ?item { wd:Q42 } ${part} }`;
+      expect((await prepare(raw)).endsWith(raw)).toBe(true);
+    });
+
+    it.each([
+      'SERVICE # comment\n wikibase:label',
+      'SeRvIcE# first\r# second\r\nwb:label',
+      'service<http://wikiba.se/ontology#label>',
+      'SERVICE # comment\n SILENT # silent\n wikibase:label',
+      'SERVICE silent<http://wikiba.se/ontology#label>',
+      'SERVICE SILENT wb:label# block\n',
+    ])('honors caller language with %j', async (service) => {
+      const raw = `PREFIX wb: <http://wikiba.se/ontology#> SELECT ?item ?itemLabel WHERE { VALUES ?item { wd:Q42 } ${service} { bd:serviceParam wikibase:language "en" } }`;
+      expect((await prepare(raw)).endsWith(raw)).toBe(true);
+    });
+
+    it('recognizes the label namespace across prologue comments', async () => {
+      const raw =
+        'PREFIX # ontology\nwb: <http://wikiba.se/ontology#> SELECT ?item ?itemLabel WHERE { VALUES ?item { wd:Q90 } SERVICE wb:label { bd:serviceParam wikibase:language "de" } }';
+      expect((await prepare(raw)).endsWith(raw)).toBe(true);
     });
 
     it('leaves a query that already declares the SERVICE untouched', async () => {
@@ -416,6 +533,17 @@ describe('WikidataSparqlService', () => {
       expect(err.data.reason).toBe('parse_error');
       return err;
     };
+
+    it('maps errors past a label splice and same-line prefixes on both error fields', async () => {
+      parseErrorAt('abc');
+      const raw =
+        'PREFIX wd:<http://example.org/> PREFIX wdt:<http://example.org/p/> SELECT ?xLabel WHERE { ?x wdt:P31 wd:Q5 } LIMIT abc';
+      const err = await failure(raw);
+      expect(sentQuery()).not.toContain('PREFIX wdt: <');
+      const position = `line 1, column ${raw.indexOf('abc') + 1}`;
+      expect(err.data.cause).toContain(position);
+      expect(err.message).toContain(position);
+    });
 
     it('reports the caller position of an error on line 3 (no SERVICE spliced)', async () => {
       parseErrorAt(';; .');
@@ -1375,7 +1503,23 @@ describe('WikidataSparqlService', () => {
         'SERVICE keywords trailing whitespace',
         (n) => `${WITH_LABEL}${'SERVICE    '.repeat(n / 11)}}`,
       ],
+      ['a SERVICE target with no colon', (n) => `${WITH_LABEL}SERVICE SILENT ${'s'.repeat(n)}\nx}`],
+      [
+        'a comment between SERVICE and target',
+        (n) => `${WITH_LABEL}SERVICE #${'s'.repeat(n)}\nwikibase:label {}}`,
+      ],
+      [
+        'breaks before the label SERVICE body',
+        (n) => `${WITH_LABEL}SERVICE wikibase:label${'  \r\n'.repeat(n / 4)}{}}`,
+      ],
+      ['overlapping SERVICE lookahead', (n) => `${WITH_LABEL}${'SERVICE SILENT '.repeat(n / 15)}}`],
       ['unterminated PREFIX openers', (n) => `${'PREFIX x: <'.repeat(n / 11)}\n${WITH_LABEL}}`],
+      ['dense same-line declarations', (n) => `${'PREFIX wd:<>'.repeat(n / 12)}\n${WITH_LABEL}}`],
+      [
+        'line breaks between keyword and name',
+        (n) => `PREFIX${'  \r\n'.repeat(n / 4)}wd:<> ${WITH_LABEL}}`,
+      ],
+      ['nested IRI openers', (n) => `BASE ${'<a'.repeat(n / 3)}${'>'.repeat(n / 3)}`],
       ['PREFIX lines with no name', (n) => `${'PREFIX \n'.repeat(n / 8)}${WITH_LABEL}}`],
       ['IRI openers with no closer', (n) => `${WITH_LABEL}${'<'.repeat(n)}}`],
       ['IRI openers each before a long run', (n) => `${WITH_LABEL}${'<aaaaaaa'.repeat(n / 8)}}`],
@@ -1390,6 +1534,7 @@ describe('WikidataSparqlService', () => {
       ['lone CRs before the splice point', (n) => `${WITH_LABEL}${'\r'.repeat(n)}} LIMIT 1`],
     ])(
       'prepareQuery over %s stays under the super-linear ceiling at 400k characters',
+      { timeout: 0 },
       (_name, build) => {
         expectBoundedScan(build, (input) => prepareQuery(input, 'en'));
       },

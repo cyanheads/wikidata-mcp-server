@@ -8,71 +8,12 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { applyCountLimit } from '@/mcp-server/tools/count-limit.js';
 import { DEFAULT_LANGUAGE, languageFallbackList } from '@/mcp-server/tools/language-code.js';
-import { getWikidataSparqlService } from '@/services/wikidata/wikidata-sparql-service.js';
-
-const isSpace = (char: string | undefined): boolean => char !== undefined && char.trim() === '';
-
-/** Index of the first character past whitespace (a byte-order mark included) and `#` comments. */
-function skipSpaceAndComments(query: string, from: number): number {
-  let i = from;
-  while (i < query.length) {
-    if (query[i] === '#') {
-      while (i < query.length && query[i] !== '\n' && query[i] !== '\r') i++;
-    } else if (isSpace(query[i])) {
-      i++;
-    } else {
-      break;
-    }
-  }
-  return i;
-}
-
-/** The run of ASCII letters starting at `from` — a keyword, if one starts there. */
-function wordAt(query: string, from: number): string {
-  let end = from;
-  while (end < query.length && /[A-Za-z]/.test(query[end] as string)) end++;
-  return query.slice(from, end);
-}
-
-/** Most characters of the leading token a `not_select_query` rejection quotes back. */
-const FORM_QUOTE_LIMIT = 30;
-
-/**
- * The query form after the prologue: the first keyword past whitespace, `#` comments, and
- * `BASE`/`PREFIX` declarations, read case-insensitively. Each declaration's IRI is consumed whole,
- * so a `#` inside one is not a comment. Returns `''` when nothing follows the prologue, the first
- * token (at most FORM_QUOTE_LIMIT characters) when no keyword starts there, and `undefined` when
- * a declaration is malformed — a syntax error for the upstream parser to locate, not another
- * query form.
- *
- * A hand scan rather than a schema pattern: JSON Schema `pattern` has no case-insensitive flag,
- * so validating clients would reject a lowercase `select`. Each step only moves forward, so the
- * scan is linear in the query length.
- */
-function queryForm(query: string): string | undefined {
-  let i = 0;
-  for (;;) {
-    i = skipSpaceAndComments(query, i);
-    const word = wordAt(query, i);
-    const keyword = word.toUpperCase();
-    if (keyword !== 'PREFIX' && keyword !== 'BASE') {
-      if (word) return word.slice(0, FORM_QUOTE_LIMIT);
-      let end = i;
-      while (end < query.length && end - i < FORM_QUOTE_LIMIT && !isSpace(query[end])) end++;
-      return query.slice(i, end);
-    }
-    i = skipSpaceAndComments(query, i + word.length);
-    if (keyword === 'PREFIX') {
-      while (i < query.length && query[i] !== ':' && query[i] !== '<' && !isSpace(query[i])) i++;
-      if (query[i] !== ':') return;
-      i = skipSpaceAndComments(query, i + 1);
-    }
-    if (query[i] !== '<') return;
-    const close = query.indexOf('>', i);
-    if (close === -1) return;
-    i = close + 1;
-  }
-}
+import { scanPrologue } from '@/services/wikidata/sparql-prologue.js';
+import {
+  getWikidataSparqlService,
+  SPARQL_ENDPOINTS,
+  type SparqlGraph,
+} from '@/services/wikidata/wikidata-sparql-service.js';
 
 /**
  * Most rows one call returns. The Query Service has no row maximum, so the ceiling is a size: 4,000
@@ -96,8 +37,11 @@ const CEILING_NOTICE = `Showing the first ${CEILING_TEXT} rows: the result has m
 const CEILING_REJECTION = `The query returned more rows than the ${CEILING_TEXT}-row ceiling. Narrow the WHERE clause, aggregate in the query (COUNT, GROUP BY), add a LIMIT of at most ${CEILING_TEXT}, or page the query with ORDER BY plus LIMIT and OFFSET.`;
 
 /** Guidance for a result with no rows. */
-const EMPTY_NOTICE =
-  'No results returned. Check query logic or broaden filters. Scholarly articles are reachable only inside SERVICE wdsubgraph:scholarly_articles { … }, and their labels only when read inside that block, with BIND(?paperLabel AS ?paperLabel) and a label SERVICE there.';
+const EMPTY_NOTICE = {
+  main: 'No results returned. Check query logic or broaden filters. For scholarly articles use graph: "scholarly" or join from main with SERVICE wdsubgraph:scholarly_articles { … }. For automatic article labels in that block, include BIND(?paperLabel AS ?paperLabel) and a label SERVICE there.',
+  scholarly:
+    'No results returned. Check query logic or broaden filters. This graph holds scholarly articles. For author or journal details use graph: "main" or join from scholarly with SERVICE wdsubgraph:wikidata_main { … }.',
+};
 
 /** One SPARQL 1.1 JSON binding value. */
 interface SparqlBinding {
@@ -195,10 +139,16 @@ const headerLine = (variables: string[]): string =>
 
 export const wikidataSparqlQuery = tool('wikidata_sparql_query', {
   title: 'Wikidata SPARQL Query',
-  description: `Execute a SPARQL SELECT query against the Wikidata Query Service. Full graph power: multi-hop traversals, aggregations, subqueries, OPTIONAL, FILTER, UNION, BIND. Standard Wikidata prefixes (wd:, wdt:, p:, ps:, pq:, wikibase:, bd:, rdfs:, schema:) are auto-injected. The wikibase:label SERVICE is also auto-injected when the query references a ?<var>Label, ?<var>Description, or ?<var>AltLabel variable and declares no label SERVICE of its own — so you can use ?itemLabel without writing the boilerplate. Scholarly articles, and every triple they own (DOI, PMID, authorship), live in a separate graph reachable only inside SERVICE wdsubgraph:scholarly_articles { … } (wdsubgraph: is predeclared). The injected label SERVICE runs on the main graph, so read a scholarly article's label inside that block, with BIND(?paperLabel AS ?paperLabel) and a label SERVICE there; a query that writes a label SERVICE gets none injected, so add a top-level one for main-graph labels. Hard server timeout is 60s; use LIMIT to keep queries fast. Each call returns at most ${CEILING_TEXT} rows; a larger result returns its first rows with truncated, shown, and cap in place of totalCount — narrow the WHERE clause or aggregate in the query, or, for a result not much larger than that, page with ORDER BY plus LIMIT and OFFSET. Bindings use the SPARQL 1.1 JSON format: each value is { type, value, "xml:lang"?, datatype? }. Use wikidata_get_labels to humanize QID results from this tool.`,
+  description: `Execute a SPARQL SELECT query against the Wikidata Query Service. Full graph power: multi-hop traversals, aggregations, subqueries, OPTIONAL, FILTER, UNION, BIND. Standard Wikidata prefixes (wd:, wdt:, p:, ps:, pq:, wikibase:, bd:, rdfs:, schema:) are auto-injected. The wikibase:label SERVICE is also auto-injected when the query references a ?<var>Label, ?<var>Description, or ?<var>AltLabel variable and declares no label SERVICE of its own — so you can use ?itemLabel without writing the boilerplate. Use graph: "scholarly" for scholarly articles and their triples (DOI, PMID, authorship). On the default graph the injected label SERVICE runs on the main graph. To join articles from main, use SERVICE wdsubgraph:scholarly_articles { … } (wdsubgraph: is predeclared) with BIND(?paperLabel AS ?paperLabel) and a label SERVICE inside that block for article labels. Add a top-level label SERVICE for main labels when writing your own. Hard server timeout is 60s; use LIMIT to keep queries fast. Each call returns at most ${CEILING_TEXT} rows; a larger result returns its first rows with truncated, shown, and cap in place of totalCount — narrow the WHERE clause or aggregate in the query, or, for a result not much larger than that, page with ORDER BY plus LIMIT and OFFSET. Bindings use the SPARQL 1.1 JSON format: each value is { type, value, "xml:lang"?, datatype? }. Use wikidata_get_labels to humanize QID results from this tool.`,
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
+    graph: z
+      .enum(Object.keys(SPARQL_ENDPOINTS) as SparqlGraph[])
+      .default('main')
+      .describe(
+        'Graph to query. The injected label SERVICE runs on the selected graph. With "scholarly", article labels resolve but authors and journals may return IDs. Use wikidata_get_labels or SERVICE wdsubgraph:wikidata_main { … } for main-graph labels.',
+      ),
     query: z
       .string()
       .min(1)
@@ -282,7 +232,7 @@ export const wikidataSparqlQuery = tool('wikidata_sparql_query', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'SPARQL syntax error — the query could not be parsed.',
       recovery:
-        'Check SPARQL syntax: verify prefix usage, bracket matching, and SELECT clause format. The error message gives the line and column in your query. Scholarly articles are reachable only inside SERVICE wdsubgraph:scholarly_articles { … }, whose wdsubgraph: prefix is predeclared.',
+        'Check SPARQL syntax: verify prefix usage, bracket matching, and SELECT clause format. When present, line and column refer to your query. For articles use graph: "scholarly" or SERVICE wdsubgraph:scholarly_articles { … } from main. From scholarly, join main with SERVICE wdsubgraph:wikidata_main { … }. The wdsubgraph: prefix is predeclared.',
     },
     {
       reason: 'timeout',
@@ -298,7 +248,7 @@ export const wikidataSparqlQuery = tool('wikidata_sparql_query', {
       when: 'The Wikidata SPARQL endpoint is rate-limiting this server: each client (user agent and IP) gets 60 seconds of query processing time per 60 seconds, and each IP at most 5 parallel queries.',
       retryable: true,
       recovery:
-        'Wait 30–60 seconds before retrying. Run at most a few queries in parallel, and keep each one fast: slow queries spend the per-minute processing budget.',
+        'Follow Retry-After when present. Otherwise wait 30–60 seconds before retrying. Run at most a few queries in parallel and keep them fast to stay within the per-minute processing budget.',
     },
     {
       reason: 'result_too_large',
@@ -310,7 +260,7 @@ export const wikidataSparqlQuery = tool('wikidata_sparql_query', {
   ],
 
   async handler(input, ctx) {
-    const form = queryForm(input.query);
+    const form = scanPrologue(input.query);
     if (form !== undefined && form.toUpperCase() !== 'SELECT') {
       throw ctx.fail(
         'not_select_query',
@@ -331,6 +281,7 @@ export const wikidataSparqlQuery = tool('wikidata_sparql_query', {
     let response: Awaited<ReturnType<typeof svc.query>>;
     try {
       response = await svc.query(input.query, input.language, input.timeout * 1000, ctx, {
+        graph: input.graph,
         maxRows: ROW_CEILING,
       });
     } catch (err) {
@@ -368,7 +319,7 @@ export const wikidataSparqlQuery = tool('wikidata_sparql_query', {
       ctx.enrich.truncated({ shown: bindings.length, cap: ROW_CEILING, guidance: CEILING_NOTICE });
     } else {
       ctx.enrich.total(bindings.length);
-      if (bindings.length === 0) ctx.enrich.notice(EMPTY_NOTICE);
+      if (bindings.length === 0) ctx.enrich.notice(EMPTY_NOTICE[input.graph]);
     }
 
     return { results: bindings, variables: response.head.vars };

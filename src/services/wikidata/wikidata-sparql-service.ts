@@ -14,6 +14,7 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { scanPrologue, skipSpaceAndComments } from './sparql-prologue.js';
 import { SparqlResultsScanner } from './sparql-results-scanner.js';
 import type { SparqlResponse } from './types.js';
 
@@ -134,17 +135,20 @@ async function network<T>(step: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Common SPARQL prefixes pre-pended to every query. */
-const SPARQL_PREFIXES = `PREFIX wd: <http://www.wikidata.org/entity/>
-PREFIX wdt: <http://www.wikidata.org/prop/direct/>
-PREFIX p: <http://www.wikidata.org/prop/>
-PREFIX ps: <http://www.wikidata.org/prop/statement/>
-PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
-PREFIX wikibase: <http://wikiba.se/ontology#>
-PREFIX bd: <http://www.bigdata.com/rdf#>
-PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-PREFIX schema: <http://schema.org/>
-`;
+const WIKIBASE_ONTOLOGY = 'http://wikiba.se/ontology#';
+
+/** Default declarations in wire order. A caller's declaration takes precedence by name. */
+const SPARQL_PREFIXES = Object.entries({
+  wd: 'http://www.wikidata.org/entity/',
+  wdt: 'http://www.wikidata.org/prop/direct/',
+  p: 'http://www.wikidata.org/prop/',
+  ps: 'http://www.wikidata.org/prop/statement/',
+  pq: 'http://www.wikidata.org/prop/qualifier/',
+  wikibase: WIKIBASE_ONTOLOGY,
+  bd: 'http://www.bigdata.com/rdf#',
+  rdfs: 'http://www.w3.org/2000/01/rdf-schema#',
+  schema: 'http://schema.org/',
+}).map(([name, iri]) => ({ name, line: `PREFIX ${name}: <${iri}>` }));
 
 /**
  * Label SERVICE snippet injected when the query asks for labels and declares no SERVICE itself.
@@ -167,42 +171,33 @@ const LABEL_SERVICE_SNIPPET = (languages: string) => {
  * A SPARQL variable (`?name` or `$name`). The name approximates the grammar's VARNAME: letters,
  * digits, combining marks, `_`, and the middle dot and tie characters it allows after the first.
  */
-const VARIABLE = /[?$][\p{L}\p{N}\p{M}_\u00B7\u203F\u2040]+/gu;
+const VARIABLE = /[?$][\p{L}\p{N}\p{M}_\u00B7\u203F\u2040]+/uy;
+const SERVICE = /SERVICE(?=[\s#<])/iy;
+const SILENT = /SILENT(?=[\s#<])/iy;
+const LABEL_TARGET = /([^\s:#<>{}]*):label/y;
+const LABEL_IRI = `<${WIKIBASE_ONTOLOGY}label>`;
 
-/**
- * True when the query references a variable the label SERVICE binds: a base name followed by
- * `Label`, `AltLabel`, or `Description`. Each variable is matched once by a single linear scan,
- * then its suffix checked, so no pattern backtracks over the query text.
- */
-function referencesLabelVariable(query: string): boolean {
-  for (const [variable] of query.matchAll(VARIABLE)) {
-    const name = variable.slice(1);
-    for (const suffix of ['Label', 'Description']) {
-      if (name.length > suffix.length && name.endsWith(suffix)) return true;
-    }
+/** SERVICE and SILENT are keywords. The target IRI and its prefix are case-sensitive. */
+function labelServiceAt(
+  query: string,
+  start: number,
+  declared: ReadonlyMap<string, string>,
+): boolean {
+  SERVICE.lastIndex = start;
+  if (!SERVICE.test(query)) return false;
+  let i = skipSpaceAndComments(query, SERVICE.lastIndex);
+  SILENT.lastIndex = i;
+  if (SILENT.test(query)) i = skipSpaceAndComments(query, SILENT.lastIndex);
+  if (query.startsWith(LABEL_IRI, i)) {
+    i += LABEL_IRI.length;
+  } else {
+    LABEL_TARGET.lastIndex = i;
+    const name = LABEL_TARGET.exec(query)?.[1];
+    if (name === undefined || (name !== 'wikibase' && declared.get(name) !== WIKIBASE_ONTOLOGY))
+      return false;
+    i = LABEL_TARGET.lastIndex;
   }
-  return false;
-}
-
-/**
- * True when the query writes its own label SERVICE, in any spelling the parser accepts: the
- * `wikibase:` prefix this service injects, any other prefix the query binds to the ontology
- * namespace, or the full IRI. Injecting a second SERVICE beside the caller's would override the
- * caller's language.
- */
-function declaresLabelService(query: string): boolean {
-  const prefixes = new Set(['wikibase']);
-  for (const [, name] of query.matchAll(
-    /PREFIX\s+([\w.-]*):\s*<http:\/\/wikiba\.se\/ontology#>/gi,
-  )) {
-    prefixes.add(name as string);
-  }
-  for (const [, name] of query.matchAll(
-    /SERVICE\s+(?:<http:\/\/wikiba\.se\/ontology#label>|([\w.-]*):label\b)/gi,
-  )) {
-    if (name === undefined || prefixes.has(name)) return true;
-  }
-  return false;
+  return query[skipSpaceAndComments(query, i)] === '{';
 }
 
 /** Most characters of a page title or plain-text error body an error message carries. */
@@ -274,26 +269,50 @@ function stringLiteralEnd(query: string, start: number): number {
 }
 
 /**
- * Index of the `}` that closes the top-level WHERE group — the first `{` met outside any
+ * Inject only for a label variable with no explicit label SERVICE. Look past the WHERE
+ * brace for variables in ORDER BY, but remember the first group's close for the splice.
+ * The top-level WHERE group starts at the first `{` met outside any
  * parenthesized projection expression, matched by depth. Braces inside string literals, IRIs,
  * `#` comments, and after a backslash escape do not count, so neither a sub-SELECT's own solution
  * modifiers nor a trailing comment or `VALUES` block can move the match. Undefined when the group
  * never closes: the query is malformed, and the upstream parser reports where.
  *
- * Each character is visited once — a string, comment, or IRI is skipped whole, and the IRI
- * pattern cannot run past the next `<` — so the scan is linear in the query length.
+ * The scan skips whole strings, comments and IRIs. SERVICE lookahead covers only the next
+ * tokens and their separators, and the IRI pattern cannot run past the next `<`.
  */
-function whereGroupClose(query: string): number | undefined {
+function labelSplicePoint(
+  query: string,
+  declared: ReadonlyMap<string, string>,
+): number | undefined {
+  let close: number | undefined;
+  let needsLabel = false;
   let braces = 0;
   let parens = 0;
   let inWhere = false;
   for (let i = 0; i < query.length; i++) {
     switch (query[i]) {
+      case '?':
+      case '$': {
+        VARIABLE.lastIndex = i;
+        const variable = VARIABLE.exec(query)?.[0];
+        if (variable) {
+          const name = variable.slice(1);
+          for (const suffix of ['Label', 'Description']) {
+            needsLabel ||= name.length > suffix.length && name.endsWith(suffix);
+          }
+          i = VARIABLE.lastIndex - 1;
+        }
+        break;
+      }
+      case 'S':
+      case 's':
+        if (labelServiceAt(query, i, declared)) return;
+        break;
       case '\\':
         i++;
         break;
       case '#':
-        while (i + 1 < query.length && query[i + 1] !== '\n' && query[i + 1] !== '\r') i++;
+        i = skipSpaceAndComments(query, i) - 1;
         break;
       case '"':
       case "'": {
@@ -319,12 +338,12 @@ function whereGroupClose(query: string): number | undefined {
         break;
       case '}':
         braces--;
-        if (braces === 0 && inWhere) return i;
+        if (braces === 0 && inWhere) close ??= i;
         if (braces < 0) return;
         break;
     }
   }
-  return;
+  return needsLabel ? close : undefined;
 }
 
 /** A query ready to send, plus what was injected into it — enough to map an error position back. */
@@ -366,14 +385,16 @@ function positionOf(text: string, index: number): { line: number; column: number
 export function prepareQuery(rawQuery: string, language: string): PreparedQuery {
   let text = rawQuery.startsWith('\uFEFF') ? rawQuery.slice(1) : rawQuery;
   let splice: PreparedQuery['splice'];
+  const declared = new Map<string, string>();
+  scanPrologue(rawQuery, declared);
 
   /**
    * Inject the label SERVICE when the query asks for a label, description, or alias variable
    * and declares no SERVICE of its own. An empty language (an internal caller that builds its
    * own label filters) skips injection.
    */
-  if (language && !declaresLabelService(text) && referencesLabelVariable(text)) {
-    const close = whereGroupClose(text);
+  if (language) {
+    const close = labelSplicePoint(text, declared);
     if (close !== undefined) {
       const snippet = `${LABEL_SERVICE_SNIPPET(language)} `;
       splice = { ...positionOf(text, close), length: snippet.length };
@@ -381,15 +402,10 @@ export function prepareQuery(rawQuery: string, language: string): PreparedQuery 
     }
   }
 
-  const declared = new Set<string>();
-  for (const line of text.split(/\r\n|\r|\n/)) {
-    const m = /^PREFIX\s+(\w+:)/i.exec(line.trim());
-    if (m?.[1]) declared.add(m[1]);
+  const needed: string[] = [];
+  for (const { name, line } of SPARQL_PREFIXES) {
+    if (!declared.has(name)) needed.push(line);
   }
-  const needed = SPARQL_PREFIXES.split('\n').filter((line) => {
-    const m = /^PREFIX\s+(\w+:)/.exec(line);
-    return m?.[1] && !declared.has(m[1]);
-  });
 
   return {
     text: needed.length ? `${needed.join('\n')}\n${text}` : text,
