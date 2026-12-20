@@ -348,7 +348,7 @@ describe('wikidataGetLabels', () => {
       languages: ['en'],
     });
     expect(direct).toEqual([
-      { type: 'text', text: '**Languages:** en | **Found:** 1\n\n**Q294:** Icelandic' },
+      { type: 'text', text: '**Languages:** en | **Found:** 1\n\n**Q294:**\n  en: Icelandic' },
     ]);
   });
 
@@ -363,7 +363,24 @@ describe('wikidataGetLabels', () => {
     expect(blocks).toEqual([
       {
         type: 'text',
-        text: '**Languages:** en | **Found:** 1\n**Redirects:** Q13154182 → Q294\n\n**Q13154182:** Icelandic',
+        text: '**Languages:** en | **Found:** 1\n**Redirects:** Q13154182 → Q294\n\n**Q13154182:**\n  en: Icelandic',
+      },
+    ]);
+  });
+
+  it('renders every returned term even when the requested codes omit a key', () => {
+    const blocks = wikidataGetLabels.format!({
+      entities: {
+        Q42: { labels: { de: 'Name', en: 'Name' }, descriptions: { fr: 'écrivain' } },
+      },
+      found: 1,
+      notFound: [],
+      languages: ['en'],
+    });
+    expect(blocks).toEqual([
+      {
+        type: 'text',
+        text: '**Languages:** en | **Found:** 1\n\n**Q42:**\n  en: Name\n  de: Name\n  fr: no label — écrivain',
       },
     ]);
   });
@@ -434,7 +451,8 @@ describe('wikidataGetLabels', () => {
     });
     const lines = (blocks[0] as { text: string }).text.split('\n');
 
-    expect(lines).toContain('**Q76:** Obama-en — 44th U.S. President');
+    expect(lines).toContain('**Q76:**');
+    expect(lines).toContain('  en: Obama-en — 44th U.S. President');
     for (const lang of langs.slice(1, -1)) expect(lines).toContain(`  ${lang}: Obama-${lang}`);
     expect(lines).toContain('  ar: Obama-ar — رئيس');
     expect(lines.join('\n')).not.toContain('total');
@@ -449,8 +467,9 @@ describe('wikidataGetLabels', () => {
     });
     const lines = (blocks[0] as { text: string }).text.split('\n');
 
-    expect(lines).toContain('**Q76:** Barack Obama');
-    expect(lines).toContain('  de: Q76 — Präsident');
+    expect(lines).toContain('**Q76:**');
+    expect(lines).toContain('  en: Barack Obama');
+    expect(lines).toContain('  de: no label — Präsident');
   });
 
   it('carries the same entries on both surfaces past the old 4-language sample (#28)', async () => {
@@ -483,15 +502,12 @@ describe('wikidataGetLabels', () => {
         (lang) => `${id}:${lang}`,
       ),
     );
-    // Primary line (`**ID:**`) plus one `  lang:` line per other language.
-    const rendered = text
-      .split('\n')
-      .filter((line) => /^(\*\*[QP]\d+:\*\*| {2}[a-z-]+: )/.test(line));
+    const rendered = text.split('\n').filter((line) => line.startsWith('  '));
     expect(structuredEntries).toHaveLength(15);
     expect(rendered).toHaveLength(structuredEntries.length);
     for (const [id, data] of Object.entries(structured.entities)) {
       for (const [lang, value] of Object.entries(data.labels)) {
-        if (lang !== 'en') expect(text).toContain(`  ${lang}: ${value}`);
+        expect(text).toContain(`  ${lang}: ${value}`);
       }
       for (const value of Object.values(data.descriptions)) expect(text).toContain(value);
       expect(text).toContain(`**${id}:**`);

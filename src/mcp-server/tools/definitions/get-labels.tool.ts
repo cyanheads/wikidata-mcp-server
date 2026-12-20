@@ -196,21 +196,19 @@ export const wikidataGetLabels = tool('wikidata_get_labels', {
 
     lines.push('');
     for (const [id, data] of Object.entries(result.entities)) {
-      const availableLanguages = [
-        ...new Set([...Object.keys(data.labels), ...Object.keys(data.descriptions)]),
-      ];
-      const primaryLanguage = availableLanguages.includes('en') ? 'en' : availableLanguages[0];
-      const primaryLabel = primaryLanguage ? data.labels[primaryLanguage] : undefined;
-      const primaryDescription = primaryLanguage ? data.descriptions[primaryLanguage] : undefined;
-      lines.push(
-        `**${id}:** ${escapeMarkdownInline(primaryLabel ?? id)}${primaryDescription ? ` — ${escapeMarkdownInline(primaryDescription)}` : ''}`,
-      );
-      // Every other returned language, one line each — the same entries structuredContent carries.
-      for (const lang of availableLanguages) {
-        if (lang === primaryLanguage) continue;
+      lines.push(`**${id}:**`);
+      // Requested order first, retaining any additional keys carried by the term maps.
+      const languages = new Set([
+        ...result.languages,
+        ...Object.keys(data.labels),
+        ...Object.keys(data.descriptions),
+      ]);
+      for (const lang of languages) {
+        const label = data.labels[lang];
         const description = data.descriptions[lang];
+        if (label === undefined && description === undefined) continue;
         lines.push(
-          `  ${lang}: ${escapeMarkdownInline(data.labels[lang] ?? id)}${description ? ` — ${escapeMarkdownInline(description)}` : ''}`,
+          `  ${lang}: ${escapeMarkdownInline(label ?? 'no label')}${description === undefined ? '' : ` — ${escapeMarkdownInline(description)}`}`,
         );
       }
     }

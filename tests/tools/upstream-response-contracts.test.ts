@@ -33,6 +33,46 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Wikidata upstream response contracts', () => {
+  it('keeps fallback terms under normalized requested codes alongside sparse records', async () => {
+    mockFetch.mockResolvedValueOnce(
+      json({
+        entities: {
+          Q42: {
+            labels: {
+              en: { value: 'Douglas Adams' },
+              zu: { value: 'Douglas Adams', language: 'mul', 'for-language': 'zu' },
+            },
+            descriptions: {
+              fr: { value: 'écrivain' },
+              zu: { value: 'writer', language: 'en', 'for-language': 'zu' },
+            },
+          },
+          P31: { id: 'P31' },
+          Q999999999: { missing: '' },
+        },
+      }),
+    );
+    const result = await runToolContract(wikidataGetLabels, {
+      ids: ['Q42', 'P31', 'Q999999999'],
+      languages: ['ZU', 'fr', 'en', 'zu', 'de'],
+    });
+    expect(result.structuredContent).toEqual({
+      entities: {
+        Q42: {
+          labels: { en: 'Douglas Adams', zu: 'Douglas Adams' },
+          descriptions: { fr: 'écrivain', zu: 'writer' },
+        },
+        P31: { labels: {}, descriptions: {} },
+      },
+      found: 2,
+      notFound: ['Q999999999'],
+      languages: ['zu', 'fr', 'en', 'de'],
+    });
+    expect(text(result)).toBe(
+      '**Languages:** zu, fr, en, de | **Found:** 2\n**Not found:** Q999999999\n\n**Q42:**\n  zu: Douglas Adams — writer\n  fr: no label — écrivain\n  en: Douglas Adams\n**P31:**',
+    );
+  });
+
   it('counts a found entity with no labels in a recognized language without a warning', async () => {
     mockFetch.mockResolvedValueOnce(json({ entities: { Q76: { id: 'Q76' } } }));
     const result = await runToolContract(wikidataGetLabels, { ids: ['Q76'], languages: ['fr'] });
@@ -43,7 +83,7 @@ describe('Wikidata upstream response contracts', () => {
       notFound: [],
       languages: ['fr'],
     });
-    expect(text(result)).toContain('**Q76:** Q76');
+    expect(text(result)).toBe('**Languages:** fr | **Found:** 1\n\n**Q76:**');
   });
 
   it('returns an explicitly requested Abstract Wikipedia link without the edition filter', async () => {

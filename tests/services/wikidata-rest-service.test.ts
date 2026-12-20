@@ -596,7 +596,7 @@ describe('WikidataRestService', () => {
       expect(
         Object.keys(wikidataGetLabels.output!.parse(result.structuredContent).entities),
       ).toEqual(ids);
-      expect(textOf(result)).toContain('**Q13154182:** Icelandic');
+      expect(textOf(result)).toContain('**Q13154182:**\n  en: Icelandic');
       expect(mockFetch).toHaveBeenCalledTimes(1);
       expect(new URL(urlOf(0)).searchParams.get('ids')).toBe(ids.join('|'));
       expect(result.structuredContent).toHaveProperty('redirects', { Q13154182: 'Q294' });
