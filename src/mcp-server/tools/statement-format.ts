@@ -96,9 +96,9 @@ function statementValueText(
 }
 
 /** One statement value as literal text or a safe URL link. */
-function formatStatementValue(
+export function formatStatementValue(
   value: NormalizedStatement['value'],
-  propertyLabels: PropertyLabels | undefined,
+  propertyLabels?: PropertyLabels,
 ): string {
   return value.type === 'url'
     ? markdownLink(value.value, value.value)

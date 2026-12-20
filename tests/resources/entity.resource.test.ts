@@ -49,8 +49,8 @@ const mockItemEntity = {
   descriptions: { en: '44th U.S. President' },
   aliases: { en: ['Obama'] },
   statements: {
-    P31: [{ value: { content: { id: 'Q5' } } }],
-    P18: [{ value: { content: 'Obama_official_portrait.jpg' } }],
+    P31: [{ rank: 'normal', value: { type: 'value', content: { id: 'Q5' } } }],
+    P18: [{ rank: 'normal', value: { type: 'value', content: 'Obama_official_portrait.jpg' } }],
   },
   sitelinks: {
     enwiki: { title: 'Barack Obama', url: 'https://en.wikipedia.org/wiki/Barack_Obama' },
@@ -151,6 +151,78 @@ describe('wikidataEntityResource', () => {
 
     expect(result).toContain('Instance of');
     expect(result).toContain('Q5');
+  });
+
+  it('shows three instance IDs and one image in upstream order for equal ranks', async () => {
+    const normal = (content: string) => ({ rank: 'normal', value: { type: 'value', content } });
+    mockFetchEntity.mockResolvedValue({
+      ...mockItemEntity,
+      statements: {
+        P31: ['Q8', 'Q2', 'Q5', 'Q3'].map(normal),
+        P18: ['Z.jpg', 'A.jpg'].map(normal),
+      },
+    });
+    const text = await wikidataEntityResource.handler({ id: 'Q76' }, resourceContext('Q76'));
+    expect(text).toContain('**Instance of:** Q8, Q2, Q5 *(resolve with wikidata_get_labels)*');
+    expect(text).toContain('**Image:** Z.jpg');
+    expect(text).not.toContain('A.jpg');
+  });
+
+  it('selects preferred statements before either display limit', async () => {
+    const claims = (rank: string, ...values: string[]) =>
+      values.map((content) => ({ rank, value: { type: 'value', content } }));
+    mockFetchEntity.mockResolvedValue({
+      ...mockItemEntity,
+      statements: {
+        P31: [
+          ...claims('normal', 'Q1', 'Q2', 'Q3'),
+          ...claims('preferred', 'Q9', 'Q7', 'Q8', 'Q6'),
+        ],
+        P18: [...claims('deprecated', 'Old.jpg'), ...claims('preferred', 'New.jpg', 'Other.jpg')],
+      },
+    });
+    const text = await wikidataEntityResource.handler({ id: 'Q76' }, resourceContext('Q76'));
+    expect(text).toContain('**Instance of:** Q9, Q7, Q8 *(resolve with wikidata_get_labels)*');
+    expect(text).toContain('**Image:** New.jpg');
+    expect(text).not.toContain('Old.jpg');
+    expect(text).not.toContain('Other.jpg');
+  });
+
+  it('omits deprecated-only properties without changing the property count', async () => {
+    mockFetchEntity.mockResolvedValue({
+      ...mockItemEntity,
+      statements: {
+        P31: [{ rank: 'deprecated', value: { type: 'value', content: 'Q5' } }],
+        P18: [{ rank: 'deprecated', value: { type: 'value', content: 'Old.jpg' } }],
+      },
+    });
+    const text = await wikidataEntityResource.handler({ id: 'Q76' }, resourceContext('Q76'));
+    expect(text).not.toContain('**Instance of:**');
+    expect(text).not.toContain('**Image:**');
+    expect(text).toContain('**Statements:** 2 properties');
+  });
+
+  it.each([
+    ['somevalue', 'unknown value'],
+    ['novalue', 'no value'],
+  ])('distinguishes %s from an ID or filename', async (type, expected) => {
+    mockFetchEntity.mockResolvedValue({
+      ...mockItemEntity,
+      statements: {
+        P31: [
+          { rank: 'deprecated', value: { type: 'value', content: 'Q5' } },
+          { rank: 'normal', value: { type } },
+        ],
+        P18: [
+          { rank: 'normal', value: { type: 'value', content: 'Old.jpg' } },
+          { rank: 'preferred', value: { type } },
+        ],
+      },
+    });
+    const text = await wikidataEntityResource.handler({ id: 'Q76' }, resourceContext('Q76'));
+    expect(text).toContain(`**Instance of:** ${expected}\n`);
+    expect(text).not.toContain('wikidata_get_labels');
+    expect(text).toContain(`**Image:** ${expected}\n`);
   });
 
   it('includes label count when entity has multiple labels', async () => {
@@ -316,7 +388,7 @@ describe('wikidataEntityResource', () => {
       id: 'Q76',
       type: 'item',
       statements: {
-        P18: [{ value: { content: { id: 'Q999' } } }], // object content, not string
+        P18: [{ rank: 'normal', value: { type: 'value', content: { id: 'Q999' } } }],
       },
     });
 
@@ -333,7 +405,7 @@ describe('wikidataEntityResource', () => {
       id: 'Q76',
       type: 'item',
       statements: {
-        P31: [{ value: { content: 'Q5' } }], // string directly
+        P31: [{ rank: 'normal', value: { type: 'value', content: 'Q5' } }],
       },
     });
 

@@ -17,6 +17,7 @@ import { DEFAULT_LANGUAGE, languageCode } from '@/mcp-server/tools/language-code
 import { statementLines } from '@/mcp-server/tools/statement-format.js';
 import { isUpstreamUnavailable } from '@/mcp-server/tools/upstream-unavailable.js';
 import { jsonBytes } from '@/mcp-server/tools/utf8-bytes.js';
+import { bestRank } from '@/services/wikidata/best-rank.js';
 import type { NormalizedStatement, RawStatement } from '@/services/wikidata/types.js';
 import {
   collectLabelPids,
@@ -77,15 +78,6 @@ function retrievalNotice(
     `Sizes add up: any selection whose listed sizes sum to ${budget} bytes or less returns its statements with those settings, and a single property is never outlined.`,
   );
   return parts.join(' ');
-}
-
-/**
- * The truthy rule SPARQL's `wdt:` reads, applied to one property: its preferred statements when
- * it has any, otherwise its normal ones, never its deprecated ones.
- */
-function bestRank(statements: RawStatement[]): RawStatement[] {
-  const preferred = statements.filter((s) => s.rank === 'preferred');
-  return preferred.length > 0 ? preferred : statements.filter((s) => s.rank === 'normal');
 }
 
 export const wikidataGetStatements = tool('wikidata_get_statements', {

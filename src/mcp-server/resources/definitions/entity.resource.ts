@@ -6,19 +6,22 @@
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { formatStatementValue } from '@/mcp-server/tools/statement-format.js';
+import { bestRank } from '@/services/wikidata/best-rank.js';
 import {
   getWikidataRestService,
   isEntityNotFoundError,
   isPId,
   isQId,
   normalizeId,
+  normalizeStatementValue,
   resolveLangValue,
 } from '@/services/wikidata/wikidata-rest-service.js';
 
 export const wikidataEntityResource = resource('wikidata://entity/{id}', {
   name: 'wikidata-entity',
   description:
-    'Wikidata entity by QID or PID — its English label and description, the number of languages it has a label in with a sample of five, and a summary of key properties (instance-of P31, image P18, enwiki sitelink, the number of properties with statements). Formatted as compact markdown. For every label and the full entity data, use the wikidata_get_entity tool.',
+    'Compact Markdown summary of a QID or PID with its English label and description, label language count and sample of five, enwiki sitelink, and number of properties with statements. Shows up to three instance-of (P31) values and one image (P18) at best rank per property (preferred if available, otherwise normal). For every label and the full entity data, use wikidata_get_entity.',
   mimeType: 'text/markdown',
   params: z.object({
     id: z.string().describe('Q-ID (e.g., "Q76") or P-ID (e.g., "P31") of the entity.'),
@@ -95,16 +98,15 @@ export const wikidataEntityResource = resource('wikidata://entity/{id}', {
     }
 
     // Instance of (P31)
-    const instanceOf = entity.statements?.P31;
-    if (instanceOf?.length) {
-      const values = instanceOf
-        .slice(0, 3)
-        .map((stmt) => {
-          const content = stmt.value?.content;
-          return (typeof content === 'string' ? content : (content as { id?: string })?.id) ?? '?';
-        })
-        .join(', ');
-      lines.push(`**Instance of:** ${values} *(resolve with wikidata_get_labels)*`);
+    const instanceOf = bestRank(entity.statements?.P31 ?? [])
+      .slice(0, 3)
+      .map(({ value }) => normalizeStatementValue('wikibase-item', value));
+    if (instanceOf.length) {
+      const hint = instanceOf.some((value) => value.type === 'wikibase-item' && isQId(value.qid))
+        ? ' *(resolve with wikidata_get_labels)*'
+        : '';
+      const values = instanceOf.map((value) => formatStatementValue(value)).join(', ');
+      lines.push(`**Instance of:** ${values}${hint}`);
     }
 
     // Wikipedia link (enwiki sitelink)
@@ -116,13 +118,10 @@ export const wikidataEntityResource = resource('wikidata://entity/{id}', {
     }
 
     // Image (P18)
-    const images = entity.statements?.P18;
-    if (images?.length) {
-      const firstImage = images[0];
-      const imgContent = firstImage?.value?.content;
-      if (typeof imgContent === 'string' && imgContent) {
-        lines.push(`**Image:** ${escapeMarkdownInline(imgContent)}`);
-      }
+    const image = bestRank(entity.statements?.P18 ?? [])[0]?.value;
+    if (image && (image.type !== 'value' || (typeof image.content === 'string' && image.content))) {
+      const value = normalizeStatementValue('commonsMedia', image);
+      lines.push(`**Image:** ${formatStatementValue(value)}`);
     }
 
     // Labels summary
